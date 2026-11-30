@@ -858,8 +858,9 @@ def _header(handler: BaseHTTPRequestHandler, name: str) -> str:
 
 def secret_ok(handler: BaseHTTPRequestHandler) -> bool:
     secret = os.environ.get("BLAND_WEBHOOK_SECRET") or ""
+    # A public host must not accept unauthenticated webhook posts.
     if not secret:
-        return True
+        return False
     candidates = [
         _header(handler, "X-Webhook-Secret"),
         _header(handler, "X-Bland-Secret"),
@@ -894,7 +895,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         path = urllib.parse.urlparse(self.path).path
         if path in {"/health", "/healthz", "/"}:
-            self._send(200, {"ok": True, "service": "noah-ghl-writeback"})
+            ready = configured()
+            self._send(200, {"ok": True, "service": "noah-ghl-writeback", "configured": ready})
             return
         self._send(404, {"ok": False, "error": "not_found"})
 
@@ -905,6 +907,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not secret_ok(self):
             self._send(401, {"ok": False, "error": "unauthorized"})
+            return
+        if not os.environ.get("GHL_PIT_TOKEN"):
+            self._send(503, {"ok": False, "error": "not_configured"})
             return
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b"{}"
@@ -923,12 +928,18 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, result)
 
 
+def configured() -> bool:
+    return bool(os.environ.get("GHL_PIT_TOKEN")) and bool(os.environ.get("BLAND_WEBHOOK_SECRET"))
+
+
 def main() -> None:
     port = int(os.environ.get("PORT", "8080"))
-    # Fail fast if the PIT is missing; do not print it.
+    # Bind and serve /health even if secrets are not yet set so the host can come up.
+    # Do not print secret values. Webhook writes stay disabled until both are present.
     if not os.environ.get("GHL_PIT_TOKEN"):
-        log("GHL_PIT_TOKEN is not set")
-        sys.exit(1)
+        log("GHL_PIT_TOKEN is not set; /health will be up but write-back is disabled")
+    if not os.environ.get("BLAND_WEBHOOK_SECRET"):
+        log("BLAND_WEBHOOK_SECRET is not set; webhook posts will be rejected")
     httpd = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     log(f"noah-ghl-writeback listening on :{port}")
     httpd.serve_forever()
