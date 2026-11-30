@@ -1,0 +1,33 @@
+{
+  "call_id": "test-delete-e2e-20261130-a1",
+  "c_id": "test-delete-e2e-20261130-a1",
+  "inbound": true,
+  "completed": true,
+  "status": "completed",
+  "queue_status": "complete",
+  "from": "+15555550137",
+  "to": "+19314633018",
+  "metadata": {
+    "test": true,
+    "tag": "TEST - delete",
+    "first_name": "TEST",
+    "last_name": "Delete"
+  },
+  "first_name": "TEST",
+  "last_name": "Delete",
+  "summary": "TEST - delete. Noah spoke with Taylor about 3.5 acres in Davidson County at 123 Test Lane, Nashville, TN. APN TEST-APN-000. Seller is asking 45000 and wants to sell this year. A callback was booked for December 2, 2026 at 2:00 PM ET. Clint will follow up. This is a fake end-to-end test contact.",
+  "recording_url": "https://example.com/test-recordings/test-delete-e2e-20261130-a1",
+  "concatenated_transcript": "user: Hello?\nassistant: Who am I speaking with?\nuser: This is Taylor Test. You can leave this as TEST Delete.\nassistant: Thanks, Taylor. I'm Noah, AcreVista's intake assistant. What's the property's county or address?\nuser: It's 123 Test Lane, Nashville, Tennessee, in Davidson County. About 3.5 acres. The APN is TEST-APN-000.\nassistant: Are you on the title, and is there a ballpark ask?\nuser: Yes, I'm on the title. I'm asking 45000. I want to sell this year.\nassistant: What's a good time for our head of acquisitions, Clint, to call you back?\nuser: December 2, 2026 at 2:00 PM ET works.\nassistant: Perfect. Clint will follow up then. Thanks for your time.",
+  "analysis": {
+    "first_name": "TEST",
+    "last_name": "Delete",
+    "county": "Davidson",
+    "property_address": "123 Test Lane, Nashville, TN",
+    "property_state": "TN",
+    "acres": "3.5",
+    "apn": "TEST-APN-000",
+    "asking_price": "45000",
+    "motivation": "wants to sell this year",
+    "callback_time": "2026-12-02T14:00:00-05:00"
+  }
+}
