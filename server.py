@@ -211,7 +211,9 @@ def is_test_payload(payload: dict[str, Any], phone: str | None) -> bool:
     if meta.get("test") or meta.get("is_test") or str(meta.get("tag") or "").lower().find("test") >= 0:
         return True
     call_id = str(payload.get("call_id") or payload.get("c_id") or "")
-    if call_id.lower().startswith("test-") or "test-delete" in call_id.lower():
+    if call_id.lower().startswith("test-") or "test-delete" in call_id.lower() or "-replay" in call_id.lower():
+        return True
+    if meta.get("replay"):
         return True
     name = " ".join(
         str(x or "")
@@ -227,7 +229,54 @@ def is_test_payload(payload: dict[str, Any], phone: str | None) -> bool:
     return is_555_test_phone(phone)
 
 
-def text_blob(payload: dict[str, Any]) -> str:
+def seller_turns(payload: dict[str, Any]) -> list[str]:
+    """Return only the seller/user utterances. Never include assistant lines."""
+    turns: list[str] = []
+    raw = payload.get("transcripts") or payload.get("transcript")
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            who = str(item.get("user") or item.get("speaker") or item.get("role") or item.get("id") or "").lower()
+            if who in {"assistant", "agent", "bot", "ai", "noah", "system"}:
+                continue
+            if who in {"user", "human", "seller", "caller", "customer"} or (who and who not in {"assistant"}):
+                # Some payloads omit a role and only label assistant; skip empty.
+                text = (item.get("text") or item.get("content") or item.get("message") or "").strip()
+                if text and who in {"user", "human", "seller", "caller", "customer"}:
+                    turns.append(text)
+    if not turns:
+        concat = payload.get("concatenated_transcript") or ""
+        if isinstance(payload.get("transcript"), str) and not concat:
+            concat = payload.get("transcript") or ""
+        for m in re.finditer(r"(?im)^\s*user\s*:\s*(.+?)(?=\n\s*(?:user|assistant)\s*:|\Z)", concat):
+            text = m.group(1).strip()
+            if text:
+                turns.append(text)
+        if not turns and concat:
+            # Single-line "user: ... assistant: ..." form
+            for m in re.finditer(r"(?i)\buser\s*:\s*(.+?)(?=\s*(?:user|assistant)\s*:|\Z)", concat):
+                text = m.group(1).strip()
+                if text:
+                    turns.append(text)
+    return turns
+
+
+def seller_text(payload: dict[str, Any]) -> str:
+    return "\n".join(seller_turns(payload))
+
+
+def text_blob(payload: dict[str, Any], seller_only: bool = True) -> str:
+    if seller_only:
+        parts = [seller_text(payload)]
+        # Structured analysis/variables are not assistant speech; include when present.
+        analysis = payload.get("analysis")
+        if isinstance(analysis, dict):
+            try:
+                parts.append(json.dumps(analysis))
+            except (TypeError, ValueError):
+                parts.append(str(analysis))
+        return "\n".join(p for p in parts if p)
     parts = [
         payload.get("summary") or "",
         payload.get("concatenated_transcript") or payload.get("transcript") or "",
@@ -245,16 +294,24 @@ def text_blob(payload: dict[str, Any]) -> str:
 
 def analysis_value(payload: dict[str, Any], *keys: str) -> str | None:
     sources: list[Any] = []
-    for cand in (payload.get("analysis"), payload.get("variables"), payload.get("metadata"), payload.get("extracted_data")):
+    # Prefer structured extraction when Bland provided it. Skip metadata (it holds agent_name).
+    for cand in (payload.get("analysis"), payload.get("extracted_data"), payload.get("variables")):
         if isinstance(cand, dict):
             sources.append(cand)
             inner = cand.get("answers") or cand.get("extracted") or cand.get("data")
             if isinstance(inner, dict):
                 sources.append(inner)
     wanted = {k.lower().replace(" ", "_") for k in keys}
+    skip_var_keys = {
+        "from", "to", "now", "now_utc", "short_from", "short_to", "call_id", "phone_number",
+        "language", "timestamp", "timezone", "direction", "media_plane", "media_plane_node",
+        "agent_name",
+    }
     for src in sources:
         for k, v in src.items():
             nk = str(k).lower().replace(" ", "_")
+            if nk in skip_var_keys:
+                continue
             if nk in wanted and v not in (None, "", [], {}):
                 return str(v).strip()
     return None
@@ -269,18 +326,214 @@ def first_match(pattern: str, text: str, flags: int = re.I) -> str | None:
     return val or None
 
 
-def extract_email(text: str) -> str | None:
-    m = re.search(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", text, re.I)
+def call_datetime(payload: dict[str, Any]) -> datetime:
+    """Call start in America/New_York. Used so relative times and 'today' follow the call date."""
+    candidates = [
+        payload.get("started_at"),
+        payload.get("start_time"),
+        payload.get("created_at"),
+        (payload.get("variables") or {}).get("timestamp") if isinstance(payload.get("variables"), dict) else None,
+    ]
+    for raw in candidates:
+        if not raw:
+            continue
+        text = str(raw).strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=ET)
+        return dt.astimezone(ET)
+    return datetime.now(ET)
+
+
+WORD_ONES = {
+    "zero": 0, "oh": 0, "nought": 0,
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9,
+    "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+    "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+}
+WORD_TENS = {
+    "twenty": 20, "thirty": 30, "forty": 40, "fourty": 40, "fifty": 50,
+    "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+}
+WORD_SCALES = {"hundred": 100, "thousand": 1000, "million": 1_000_000}
+AGENT_NAME_BLOCKLIST = {"noah", "acre", "vista", "clint", "acrevista"}
+NAME_NOISE = {
+    "yeah", "yes", "yep", "yup", "hi", "hello", "hey", "this", "it's", "its",
+    "ok", "okay", "right", "correct", "thanks", "thank", "bye", "goodbye",
+    "no", "nope", "nah", "um", "uh", "hmm", "mhmm",
+}
+
+
+def _tokenize_words(text: str) -> list[str]:
+    text = text.lower().replace("o'clock", " ").replace("oclock", " ")
+    text = text.replace("-", " ").replace(".", " ").replace(",", " ")
+    return [t for t in re.split(r"[^a-z0-9]+", text) if t]
+
+
+def spoken_digit_string(text: str) -> str:
+    """Turn 'six one five six six nine' or mixed digits into a digit string."""
+    out: list[str] = []
+    for tok in _tokenize_words(text):
+        if tok.isdigit():
+            out.append(tok)
+        elif tok in WORD_ONES and WORD_ONES[tok] <= 9:
+            out.append(str(WORD_ONES[tok]))
+        elif tok == "o":
+            out.append("0")
+    return "".join(out)
+
+
+def words_to_int(text: str) -> int | None:
+    tokens = _tokenize_words(text)
+    if not tokens:
+        return None
+    if tokens == ["a"]:
+        return None
+    total = 0
+    current = 0
+    used = False
+    for tok in tokens:
+        if tok in WORD_ONES:
+            current += WORD_ONES[tok]
+            used = True
+        elif tok in WORD_TENS:
+            current += WORD_TENS[tok]
+            used = True
+        elif tok in WORD_SCALES:
+            scale = WORD_SCALES[tok]
+            if current == 0:
+                current = 1
+            current *= scale
+            if scale >= 1000:
+                total += current
+                current = 0
+            used = True
+        elif tok.isdigit():
+            current += int(tok)
+            used = True
+        elif tok in {"and", "a", "dollars", "dollar", "bucks"}:
+            continue
+        else:
+            return None
+    if not used:
+        return None
+    return total + current
+
+
+def parse_asking_price(text: str) -> str | None:
+    # Numeric first: $179,900 / 179900 / 179.9k
+    m = re.search(r"\$?\s*([\d,]+(?:\.\d+)?)\s*(k|thousand)?\b", text, re.I)
+    if m and re.search(r"\d", m.group(1)):
+        num = float(m.group(1).replace(",", ""))
+        if m.group(2):
+            num *= 1000
+        if num >= 100:
+            return str(int(num) if num == int(num) else num)
+
+    # Standard spoken: "one hundred seventy-nine thousand nine hundred"
+    scaled = words_to_int(text)
+    if scaled is not None and scaled >= 100:
+        return str(scaled)
+
+    # Real-estate shorthand: "one seventy-nine nine" -> 179,900
+    tokens = _tokenize_words(text)
+    vals: list[int] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in WORD_TENS and i + 1 < len(tokens) and tokens[i + 1] in WORD_ONES and WORD_ONES[tokens[i + 1]] < 10:
+            vals.append(WORD_TENS[tok] + WORD_ONES[tokens[i + 1]])
+            i += 2
+            continue
+        if tok in WORD_ONES:
+            vals.append(WORD_ONES[tok])
+        elif tok in WORD_TENS:
+            vals.append(WORD_TENS[tok])
+        elif tok.isdigit() and len(tok) <= 2:
+            vals.append(int(tok))
+        i += 1
+    if len(vals) == 3 and 1 <= vals[0] <= 9 and 1 <= vals[1] <= 99 and 1 <= vals[2] <= 9:
+        return str(vals[0] * 100000 + vals[1] * 1000 + vals[2] * 100)
+    if len(vals) == 2 and 1 <= vals[0] <= 9 and 1 <= vals[1] <= 99:
+        # "two fifty" -> 250,000
+        return str(vals[0] * 100000 + vals[1] * 1000)
+    return None
+
+
+def parse_spoken_phone(text: str) -> str | None:
+    # Try a compact spoken/digit run first.
+    digits = spoken_digit_string(text)
+    # Also allow already-formatted numbers.
+    if not digits:
+        return normalize_phone(text)
+    # 10 or 11 digit windows
+    for length in (11, 10):
+        if len(digits) >= length:
+            # Prefer a window that looks like a US number
+            for i in range(0, len(digits) - length + 1):
+                chunk = digits[i : i + length]
+                phone = normalize_phone(chunk)
+                if phone:
+                    return phone
+    return normalize_phone(digits)
+
+
+def parse_apn(text: str) -> str | None:
+    m = re.search(r"(?:apn|parcel(?:\s+number)?)\s*(?:is\s*|[:=]\s*)?(.*)$", text, re.I | re.S)
     if not m:
         return None
-    email = m.group(0).rstrip(".")
-    if email.lower().endswith(("@example.com", "@test.local")):
-        return email
-    return email
+    phrase = m.group(1)
+    tokens = _tokenize_words(phrase)
+    parts: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok.isdigit():
+            parts.append(tok)
+        elif tok in WORD_ONES and WORD_ONES[tok] <= 9:
+            d = str(WORD_ONES[tok])
+            # Skip a spoken leading "zero" when the next token already starts with 0.
+            nxt = tokens[i + 1] if i + 1 < len(tokens) else ""
+            if d == "0" and not parts and nxt.isdigit() and nxt.startswith("0"):
+                i += 1
+                continue
+            parts.append(d)
+        i += 1
+    raw = "".join(parts)
+    raw = re.sub(r"\D", "", raw)
+    if len(raw) >= 6:
+        return raw
+    return None
+
+
+def extract_email(text: str) -> str | None:
+    if not text:
+        return None
+    # Prefer a real address already in the text (summary, analysis, or typed email).
+    m = re.search(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", text, re.I)
+    if m:
+        return m.group(0).rstrip(".")
+    # Spoken emails like "Authors. at. landdev.com." — parse each line separately
+    # so neighboring turns are not glued into the local part.
+    for line in text.splitlines():
+        spoken = re.sub(r"[\s.]+at[\s.]+", "@", line.strip(), flags=re.I)
+        spoken = re.sub(r"[\s.]+dot[\s.]+", ".", spoken, flags=re.I)
+        spoken = re.sub(r"\s+", "", spoken)
+        m = re.search(r"[A-Z0-9._%+-]{1,64}@[A-Z0-9.-]+\.[A-Z]{2,}", spoken, re.I)
+        if m:
+            return m.group(0).rstrip(".").lower()
+    return None
 
 
 def extract_fields(payload: dict[str, Any], phone: str | None) -> dict[str, str]:
-    text = text_blob(payload)
+    turns = seller_turns(payload)
+    text = "\n".join(turns)
     out: dict[str, str] = {}
 
     def take(key: str, *aliases: str, pattern: str | None = None) -> None:
@@ -290,9 +543,9 @@ def extract_fields(payload: dict[str, Any], phone: str | None) -> dict[str, str]
         if val:
             out[key] = val
 
-    take("county", "property_county", pattern=r"(?:county(?:\s+is|\s*[:=])\s+|in\s+)([A-Za-z][A-Za-z .'-]{1,40}?)\s+county")
+    take("county", "property_county", pattern=r"([A-Za-z][A-Za-z .'-]{1,40}?)\s+County")
     if "county" not in out:
-        take("county", pattern=r"([A-Za-z][A-Za-z .'-]{1,40}?)\s+County")
+        take("county", pattern=r"(?:county(?:\s+is|\s*[:=])\s+|in\s+)([A-Za-z][A-Za-z .'-]{1,40}?)\s+county")
 
     take(
         "property_address",
@@ -300,8 +553,51 @@ def extract_fields(payload: dict[str, Any], phone: str | None) -> dict[str, str]
         "property_address",
         pattern=r"(?:property(?:'s)? address|address(?:\s+is|\s*[:=]))\s+(.+?)(?:[\n]|$)",
     )
-    take("apn", "parcel", "parcel_number", pattern=r"(?:APN|parcel(?:\s+number)?)\s*(?:is\s*|[:=]\s*)([A-Za-z0-9][A-Za-z0-9\-./]{2,40})")
-    take("acres", "acreage", pattern=r"(\d+(?:\.\d+)?)\s*(?:acres|acre)\b")
+
+    apn = analysis_value(payload, "apn", "parcel", "parcel_number")
+    if not apn:
+        for turn in turns:
+            apn = parse_apn(turn)
+            if apn:
+                break
+        if not apn:
+            apn = parse_apn(text)
+    if apn:
+        out["apn"] = apn
+
+    acres = analysis_value(payload, "acres", "acreage")
+    if acres:
+        try:
+            num = float(re.sub(r"[^0-9.]", "", str(acres)) or "nan")
+            acres = str(int(num) if num == int(num) else num)
+        except ValueError:
+            pass
+        out["acres"] = acres
+    else:
+        m = re.search(r"(\d+(?:\.\d+)?)\s*(?:acres|acre)\b", text, re.I)
+        if m:
+            out["acres"] = m.group(1)
+        else:
+            for turn in turns:
+                raw = turn.strip().rstrip(".")
+                tokens = _tokenize_words(raw)
+                if not tokens or len(tokens) > 4:
+                    continue
+                # A short "ten" / "3.5" / "ten acres" utterance only.
+                allowed = set(WORD_ONES) | set(WORD_TENS) | {"hundred", "point", "and", "acres", "acre"}
+                if all(tok in allowed or re.fullmatch(r"\d+(?:\.\d+)?", tok) for tok in tokens):
+                    if any(tok in {"acres", "acre"} for tok in tokens) or len(tokens) <= 3:
+                        # Exclude something that is clearly a spelled phone fragment (4+ digit words).
+                        digitish = [tok for tok in tokens if tok in WORD_ONES or tok.isdigit()]
+                        if len(digitish) >= 4:
+                            continue
+                        if re.fullmatch(r"\d{1,4}(?:\.\d+)?", raw):
+                            out["acres"] = raw.lstrip("0") or raw
+                            break
+                        w = words_to_int(re.sub(r"\b(acres|acre)\b", "", raw, flags=re.I))
+                        if w is not None and 0 < w <= 640:
+                            out["acres"] = str(w)
+                            break
 
     state = analysis_value(payload, "property_state", "state")
     if not state:
@@ -317,35 +613,36 @@ def extract_fields(payload: dict[str, Any], phone: str | None) -> dict[str, str]
         st = state.strip()
         out["property_state"] = US_STATES.get(st.lower(), st.upper() if len(st) == 2 else st)
 
-    take("motivation", "selling_reason", "reason", pattern=r"(?:selling because|motivation(?:\s+is|\s*[:=])|reason(?:\s+is|\s*[:=]))\s+(.+?)(?:[\n]|$)")
-    take(
-        "asking_price",
-        "asking",
-        "ballpark_ask",
-        "seller_ask",
-        pattern=r"(?:asking(?:\s+price)?|ballpark ask|wants)\s*(?:is\s*)?\$?\s*([\d,]+(?:\.\d{2})?)\s*(?:k\b|thousand)?",
-    )
-    if "asking_price" in out:
-        raw = out["asking_price"].lower().replace(",", "").replace("$", "").strip()
-        m = re.match(r"([\d.]+)\s*(k|thousand)?", raw)
-        if m:
-            num = float(m.group(1))
-            if m.group(2):
-                num *= 1000
-            out["asking_price"] = str(int(num) if num == int(num) else num)
+    take("motivation", "selling_reason", "reason", "timeline", pattern=r"(?:selling because|motivation(?:\s+is|\s*[:=])|reason(?:\s+is|\s*[:=])|timeline would probably be|timeline(?:\s+is|\s*[:=])?)\s+(.+?)(?:[\n]|$)")
 
-    take("phone_2", "callback_phone", "best_callback", "best_number")
-    if "phone_2" not in out:
-        # A second number stated as a callback, not the caller ANI itself.
-        for m in re.finditer(
-            r"(?:call(?:\s+me)?\s+(?:back\s+)?(?:at|on)|best(?:\s+callback)?(?:\s+number)?(?:\s+is)?|other number(?:\s+is)?)\s*:?\s*(\+?1?[\s.\-.(]*\d{3}[)\s.\-]*\d{3}[\s.\-]*\d{4})",
-            text,
-            re.I,
-        ):
-            cand = normalize_phone(m.group(1))
-            if cand and cand != normalize_phone(phone):
-                out["phone_2"] = cand
+    asking = analysis_value(payload, "asking_price", "asking", "ballpark_ask", "seller_ask")
+    if asking:
+        parsed = parse_asking_price(asking) or asking
+        out["asking_price"] = parsed
+    else:
+        # Prefer the seller turn after an asking-price question, else any seller turn that parses as money.
+        for turn in turns:
+            parsed = parse_asking_price(turn)
+            if parsed:
+                out["asking_price"] = parsed
+                # Don't break on a callback-number-sized value from a phone turn
+                digits = re.sub(r"\D", "", turn)
+                if len(digits) >= 10:
+                    out.pop("asking_price", None)
+                    continue
                 break
+
+    phone2 = analysis_value(payload, "phone_2", "callback_phone", "best_callback", "best_number")
+    if phone2:
+        phone2 = normalize_phone(phone2) or parse_spoken_phone(phone2)
+    if not phone2:
+        for turn in turns:
+            cand = parse_spoken_phone(turn)
+            if cand and cand != normalize_phone(phone):
+                phone2 = cand
+                break
+    if phone2 and phone2 != normalize_phone(phone):
+        out["phone_2"] = phone2
 
     # Purchase Date only when an exact calendar date is present — never "about 10 years".
     date_val = analysis_value(payload, "purchase_date", "date_purchased", "bought_on")
@@ -370,90 +667,152 @@ def extract_fields(payload: dict[str, Any], phone: str | None) -> dict[str, str]
 
 
 def extract_name(payload: dict[str, Any]) -> tuple[str | None, str | None]:
-    variables = payload.get("variables") if isinstance(payload.get("variables"), dict) else {}
-    meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
-    first = (
-        payload.get("first_name")
-        or variables.get("first_name")
-        or meta.get("first_name")
-        or analysis_value(payload, "first_name", "name")
-    )
-    last = payload.get("last_name") or variables.get("last_name") or meta.get("last_name") or analysis_value(payload, "last_name")
+    # Structured fields first, then seller turns only. Never parse assistant speech
+    # (that is how "this is Noah with" became firstName=Noah lastName=With).
+    first = analysis_value(payload, "first_name", "seller_first_name", "seller_name")
+    last = analysis_value(payload, "last_name", "seller_last_name")
+    if not first:
+        first = None
     if first and " " in str(first) and not last:
         parts = str(first).split(None, 1)
         first, last = parts[0], parts[1]
+
+    def clean(n: str | None) -> str | None:
+        if not n:
+            return None
+        n = str(n).strip().strip(".,!?").title()
+        if not n or n.lower() in NAME_NOISE or n.lower() in AGENT_NAME_BLOCKLIST:
+            return None
+        if not re.fullmatch(r"[A-Za-z][A-Za-z'\-]*", n):
+            return None
+        return n
+
     if not first:
-        text = text_blob(payload)
-        m = re.search(
-            r"(?:my name is|this is|i'm|i am|speaking with)\s+([A-Z][a-zA-Z'-]{1,30}(?:\s+[A-Z][a-zA-Z'-]{1,30})?)",
-            text,
-            re.I,
-        )
-        if m:
-            parts = m.group(1).split(None, 1)
-            first = parts[0]
-            last = parts[1] if len(parts) > 1 else None
-    first = str(first).strip().title() if first else None
-    last = str(last).strip().title() if last else None
-    if first and first.lower() in {"yeah", "yes", "hi", "hello", "this", "it's", "its"}:
-        first = None
+        for turn in seller_turns(payload):
+            t = turn.strip().strip(".,!?")
+            m = re.search(
+                r"(?:my name is|this is|i'm|i am|it's|name's)\s+([A-Za-z][A-Za-z'\-]*(?:\s+[A-Za-z][A-Za-z'\-]*)?)",
+                t,
+                re.I,
+            )
+            if m:
+                parts = m.group(1).split()
+                first, last = parts[0], (parts[1] if len(parts) > 1 else last)
+                break
+            # A short stand-alone "Dave Roberts" turn
+            parts = t.split()
+            if 1 <= len(parts) <= 3 and all(re.fullmatch(r"[A-Za-z][A-Za-z'\-]*\.?", p) for p in parts):
+                names = [p.strip(".") for p in parts]
+                if all(clean(n) for n in names) and names[0].lower() not in NAME_NOISE:
+                    first = names[0]
+                    last = " ".join(names[1:]) or last
+                    break
+    first, last = clean(first), clean(last)
+    if first and first.lower() in AGENT_NAME_BLOCKLIST:
+        first, last = None, None
+    if last and last.lower() in AGENT_NAME_BLOCKLIST:
+        last = None
     return first, last
 
 
-def parse_booked_time(payload: dict[str, Any]) -> datetime | None:
+def parse_booked_time(payload: dict[str, Any], call_dt: datetime | None = None) -> datetime | None:
     raw = analysis_value(
         payload,
         "callback_time",
         "callback_at",
         "booked_time",
         "scheduled_callback",
-        "callback",
         "appointment_time",
     )
-    text_sources = [raw or "", payload.get("summary") or "", payload.get("concatenated_transcript") or ""]
-    blob = "\n".join(text_sources)
-    # ISO first
+    call_dt = call_dt or call_datetime(payload)
     if raw:
         try:
-            iso = raw.replace("Z", "+00:00")
+            iso = str(raw).replace("Z", "+00:00")
             dt = datetime.fromisoformat(iso)
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=ET)
             return dt.astimezone(ET)
         except ValueError:
-            pass
-    # "December 2, 2026 at 2:00 PM ET" / "tomorrow at 3pm" / "today at 4:30 p.m."
-    m = re.search(
-        r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
-        r"aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
-        r"\s+\d{1,2}(?:,?\s+\d{4})?\s+(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)",
-        blob,
-        re.I,
-    )
-    if m:
-        dt = _parse_when(m.group(0))
-        if dt:
-            return dt
-    m = re.search(
-        r"\b(today|tomorrow)\b(?:[^\n]{0,40})?\b(?:at\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm))",
-        blob,
-        re.I,
-    )
-    if m:
-        return _parse_relative(m.group(1), m.group(2))
-    m = re.search(
-        r"(?:callback|call(?:\s+you)?\s+back|booked|scheduled)\s+(?:for\s+|at\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm))",
-        blob,
-        re.I,
-    )
-    if m:
-        return _parse_relative("today", m.group(1))
+            parsed = _parse_when_phrase(str(raw), call_dt)
+            if parsed:
+                return parsed
+    # Seller turns first, then the summary (which is post-call narrative, not assistant speech).
+    blobs = [seller_text(payload), payload.get("summary") or ""]
+    for blob in blobs:
+        parsed = _parse_when_phrase(blob, call_dt)
+        if parsed:
+            return parsed
     return None
 
 
-def _parse_when(phrase: str) -> datetime | None:
+_WEEKDAYS = {
+    "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
+    "friday": 4, "saturday": 5, "sunday": 6,
+    "mon": 0, "tue": 1, "tues": 1, "wed": 2, "thu": 3, "thur": 3, "thurs": 3,
+    "fri": 4, "sat": 5, "sun": 6,
+}
+
+
+def _parse_when_phrase(blob: str, call_dt: datetime) -> datetime | None:
+    if not blob:
+        return None
+    # "December 2, 2026 at 2:00 PM ET"
+    m = re.search(
+        r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+        r"aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+        r"\s+\d{1,2}(?:,?\s+\d{4})?\s+(?:at\s+)?(?:\d{1,2}(?::\d{2})?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s*(?:o'?clock\s*)?(?:am|pm)",
+        blob,
+        re.I,
+    )
+    if m:
+        dt = _parse_when(m.group(0), call_dt)
+        if dt:
+            return dt
+    # "next Friday at one o'clock p.m. Eastern" / "this Thursday at 3pm"
+    m = re.search(
+        r"\b(?:(next|this|coming)\s+)?"
+        r"(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)"
+        r"(?:[^\n]{0,40}?)?(?:at\s+)?((?:\d{1,2}(?::\d{2})?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s*(?:o'?clock\s*)?(?:a\.?m\.?|p\.?m\.?))",
+        blob,
+        re.I,
+    )
+    if m:
+        clock = _parse_clock(m.group(3))
+        if clock:
+            return _weekday_due(call_dt, m.group(2), clock[0], clock[1], m.group(1))
+    m = re.search(
+        r"\b(today|tomorrow)\b(?:[^\n]{0,40})?\b(?:at\s+)?((?:\d{1,2}(?::\d{2})?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s*(?:o'?clock\s*)?(?:am|pm))",
+        blob,
+        re.I,
+    )
+    if m:
+        return _parse_relative(m.group(1), m.group(2), call_dt)
+    return None
+
+
+def _weekday_due(call_dt: datetime, weekday: str, hour: int, minute: int, modifier: str | None) -> datetime:
+    target = _WEEKDAYS[weekday.lower()]
+    days_ahead = (target - call_dt.weekday()) % 7
+    # "next Friday" on a Friday (or later that Friday after the time) rolls a week.
+    # On Mon–Thu, "next Friday" is the coming Friday of this week.
+    if days_ahead == 0:
+        days_ahead = 7
+    due = (call_dt + timedelta(days=days_ahead)).replace(hour=hour, minute=minute, second=0, microsecond=0)
+    return due
+
+
+def _parse_when(phrase: str, call_dt: datetime | None = None) -> datetime | None:
+    call_dt = call_dt or datetime.now(ET)
     phrase = re.sub(r"[,\s]+", " ", phrase.strip(), flags=re.I)
     phrase = re.sub(r"\s+at\s+", " ", phrase, flags=re.I)
+    phrase = re.sub(r"\s+o'?clock", "", phrase, flags=re.I)
+    # Replace spoken hours before strptime
+    spoken_hours = {
+        "one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6",
+        "seven": "7", "eight": "8", "nine": "9", "ten": "10", "eleven": "11", "twelve": "12",
+    }
+    for w, n in spoken_hours.items():
+        phrase = re.sub(rf"\b{w}\b", n, phrase, flags=re.I)
     for fmt in (
         "%B %d %Y %I:%M %p",
         "%B %d %Y %I %p",
@@ -467,36 +826,42 @@ def _parse_when(phrase: str) -> datetime | None:
         try:
             dt = datetime.strptime(phrase, fmt)
             if dt.year == 1900:
-                now = datetime.now(ET)
-                dt = dt.replace(year=now.year)
+                dt = dt.replace(year=call_dt.year)
             return dt.replace(tzinfo=ET)
         except ValueError:
             continue
     return None
 
 
-def _parse_relative(day_word: str, time_str: str) -> datetime | None:
-    now = datetime.now(ET)
+def _parse_relative(day_word: str, time_str: str, call_dt: datetime | None = None) -> datetime | None:
+    call_dt = call_dt or datetime.now(ET)
     t = _parse_clock(time_str)
     if not t:
         return None
     hour, minute = t
-    base = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if day_word.lower() == "tomorrow" or (day_word.lower() == "today" and base <= now):
-        if day_word.lower() == "tomorrow":
-            base = base + timedelta(days=1)
-        elif base <= now:
-            base = base + timedelta(days=1)
+    base = call_dt.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if day_word.lower() == "tomorrow":
+        base = base + timedelta(days=1)
+    elif day_word.lower() == "today" and base <= call_dt:
+        base = base + timedelta(days=1)
     return base
 
 
 def _parse_clock(time_str: str) -> tuple[int, int] | None:
-    m = re.search(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)", time_str, re.I)
+    text = time_str.strip()
+    text = re.sub(r"o'?clock", "", text, flags=re.I)
+    spoken_hours = {
+        "one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6",
+        "seven": "7", "eight": "8", "nine": "9", "ten": "10", "eleven": "11", "twelve": "12",
+    }
+    for w, n in spoken_hours.items():
+        text = re.sub(rf"\b{w}\b", n, text, flags=re.I)
+    m = re.search(r"(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)", text, re.I)
     if not m:
         return None
     hour = int(m.group(1))
     minute = int(m.group(2) or 0)
-    ap = m.group(3).lower()
+    ap = re.sub(r"\.", "", m.group(3).lower())
     if hour == 12:
         hour = 0 if ap == "am" else 12
     elif ap == "pm":
@@ -506,8 +871,8 @@ def _parse_clock(time_str: str) -> tuple[int, int] | None:
     return None
 
 
-def default_due() -> datetime:
-    now = datetime.now(ET)
+def default_due(call_dt: datetime | None = None) -> datetime:
+    now = call_dt or datetime.now(ET)
     due = now.replace(hour=17, minute=0, second=0, microsecond=0)
     if due <= now:
         due = due + timedelta(days=1)
@@ -515,7 +880,8 @@ def default_due() -> datetime:
 
 
 def outcome_tags(payload: dict[str, Any], booked: datetime | None) -> list[str]:
-    text = text_blob(payload).lower()
+    # Seller speech only — Noah's question "email if we send a written offer" must not tag the contact.
+    text = seller_text(payload).lower()
     tags: list[str] = []
     if re.search(r"\b(do not call|don't call|dnc|remove me|take me off)\b", text):
         tags.append("status:dnc")
@@ -711,10 +1077,11 @@ def handle_webhook(payload: dict[str, Any]) -> dict[str, Any]:
     if test and not first:
         first, last = "TEST", "Delete"
 
+    call_dt = call_datetime(payload)
     fields = extract_fields(payload, phone)
-    email = extract_email(text_blob(payload))
-    booked = parse_booked_time(payload)
-    due = booked or default_due()
+    email = extract_email(seller_text(payload)) or extract_email(payload.get("summary") or "")
+    booked = parse_booked_time(payload, call_dt)
+    due = booked or default_due(call_dt)
     tags_to_add = ["noah-intake", *outcome_tags(payload, booked)]
     if test:
         tags_to_add.append("TEST - delete")
@@ -768,13 +1135,15 @@ def handle_webhook(payload: dict[str, Any]) -> dict[str, Any]:
     update_body["tags"] = merged_tags
     if email and not contact.get("email") and not test:
         update_body["email"] = email
-    if created is False:
-        # Fill name only when missing / placeholder.
+    if first:
         existing_first = (contact.get("firstName") or "").strip()
-        if first and (not existing_first or existing_first.lower() in {"unknown", "inbound", "seller"}):
+        existing_last = (contact.get("lastName") or "").strip()
+        stale = existing_first.lower() in {"unknown", "inbound", "seller", "noah"} or existing_last.lower() in AGENT_NAME_BLOCKLIST
+        if created is False and (not existing_first or stale or test):
             update_body["firstName"] = first
             if last:
                 update_body["lastName"] = last
+            update_body["name"] = " ".join(p for p in (first, last) if p)
     if test:
         update_body["dnd"] = True
     if update_body:
@@ -783,9 +1152,10 @@ def handle_webhook(payload: dict[str, Any]) -> dict[str, Any]:
             contact = updated
 
     display_name = (
-        contact.get("name")
+        (" ".join(p for p in (first, last) if p).strip() if first else "")
+        or contact.get("name")
         or " ".join(p for p in (contact.get("firstName"), contact.get("lastName")) if p)
-        or (f"{first} {last or ''}".strip() if first else "seller")
+        or "seller"
     )
     recording = payload.get("recording_url") or payload.get("recording") or ""
     transcript = payload.get("concatenated_transcript") or payload.get("transcript") or ""
@@ -805,6 +1175,10 @@ def handle_webhook(payload: dict[str, Any]) -> dict[str, Any]:
     note_lines.append("")
     note_lines.append("Summary:")
     note_lines.append(summary)
+    if not booked:
+        due_label_note = due.strftime("%a %b %-d, %Y %-I:%M %p ET")
+        note_lines.append("")
+        note_lines.append(f"No callback time was booked; task is due {due_label_note} (end-of-day fallback).")
     if excerpt:
         note_lines.append("")
         note_lines.append("Transcript excerpt:")
@@ -819,7 +1193,7 @@ def handle_webhook(payload: dict[str, Any]) -> dict[str, Any]:
         task_why = f"No callback time booked — follow up by {due_label}"
         title = f"Follow up with {display_name} today (Noah intake)"
         # If we rolled to tomorrow after 5 PM, say so plainly.
-        if due.date() != datetime.now(ET).date():
+        if due.date() != call_dt.date():
             title = f"Follow up with {display_name} (Noah intake)"
     if test:
         title = f"TEST - delete: {title}"

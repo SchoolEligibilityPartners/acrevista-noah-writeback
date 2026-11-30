@@ -36,9 +36,11 @@ def fail(msg: str) -> None:
     sys.exit(1)
 
 
-def post_webhook(payload: dict, secret: str) -> tuple[int, dict]:
+def post_webhook(payload: dict, secret: str | None) -> tuple[int, dict]:
     data = json.dumps(payload).encode()
-    headers = {"Content-Type": "application/json", "X-Webhook-Secret": secret}
+    headers = {"Content-Type": "application/json"}
+    if secret is not None:
+        headers["X-Webhook-Secret"] = secret
     req = urllib.request.Request(BASE_URL.rstrip("/") + "/webhook/bland", data=data, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
@@ -56,9 +58,26 @@ def main() -> None:
     if not token:
         fail("GHL_PIT_TOKEN is not set")
     secret = os.environ.get("BLAND_WEBHOOK_SECRET") or ""
+    secret_file = Path("/tmp/noah-secrets/BLAND_WEBHOOK_SECRET")
+    if not secret and secret_file.exists():
+        secret = secret_file.read_text().strip()
+    if not secret:
+        fail("BLAND_WEBHOOK_SECRET is not set")
     payload = json.loads(SAMPLE.read_text())
+    # Distinct call id for this live run so notes cannot collide with earlier local tests.
+    payload["call_id"] = "test-delete-e2e-20261130-live"
+    payload["c_id"] = payload["call_id"]
     phone = normalize_phone(payload["from"])
     call_id = payload["call_id"]
+
+    # Unsigned request must be rejected and must not create a contact.
+    unsigned_status, unsigned_body = post_webhook(payload, None)
+    print("unsigned HTTP", unsigned_status, "error", unsigned_body.get("error"))
+    if unsigned_status != 401 or unsigned_body.get("error") != "unauthorized":
+        fail(f"unsigned POST was not rejected: HTTP {unsigned_status} {unsigned_body}")
+    leftover = search_contact(token, LOC, phone)
+    if leftover:
+        fail("unsigned POST created or matched a contact before the signed test")
 
     status, result = post_webhook(payload, secret)
     print("webhook HTTP", status, "ok", result.get("ok"), "keys", sorted(result.keys()))
@@ -115,6 +134,41 @@ def main() -> None:
     print("contact phone last10 present", bool(last10(contact.get("phone"))))
     if last10(contact.get("phone")) != last10(phone):
         fail("contact phone does not match the test number")
+    name = (contact.get("name") or f"{contact.get('firstName') or ''} {contact.get('lastName') or ''}").strip()
+    print("contact name_is_test", "test" in name.lower() and "delete" in name.lower())
+    if "test" not in name.lower() or "delete" not in name.lower():
+        fail(f"contact name is not TEST - delete: {name!r}")
+
+    expected_fields = {
+        "sReAPqGdNxkUbUDoTuUF": "Davidson",  # County
+        "PkA1tDjcIEK85oYR5gMi": "123 Test Lane, Nashville, TN",  # Property Address
+        "15MG6LKHeMY3QjMemDDa": "TN",  # Property State
+        "6aTESW4YjyW7SyfwM9Ba": "3.5",  # Acres
+        "BCo6ThqHpm8O5pi0bOaA": "TEST-APN-000",  # APN
+        "Yq1zg9tzIb67lVdV2496": "45000",  # Asking Price
+        "7hGXxVN9czAPM1GuFYzf": "wants to sell this year",  # Motivation
+    }
+    raw_fields = contact.get("customFields") or contact.get("customField") or []
+    got = {}
+    for f in raw_fields if isinstance(raw_fields, list) else []:
+        if not isinstance(f, dict):
+            continue
+        fid = f.get("id")
+        val = f.get("value") or f.get("fieldValue") or f.get("field_value")
+        if fid:
+            got[fid] = str(val or "")
+    missing_fields = []
+    for fid, want in expected_fields.items():
+        actual = got.get(fid, "")
+        if actual != want and want not in actual:
+            missing_fields.append(fid)
+    summary_id = "d99IGhSTrsujOyO7rL5A"
+    summary_val = got.get(summary_id, "")
+    if "TEST - delete" not in summary_val and "3.5 acres" not in summary_val and "Davidson" not in summary_val:
+        missing_fields.append(summary_id)
+    print("custom_fields_checked", len(expected_fields) + 1, "mismatched", len(missing_fields))
+    if missing_fields:
+        fail(f"custom field mismatches for ids: {missing_fields}")
 
     st, notes_wrap = ghl_request("GET", f"/contacts/{contact_id}/notes", token)
     if st != 200:
