@@ -1219,10 +1219,11 @@ def add_note(token: str, contact_id: str, body_text: str) -> str | None:
 
 
 def add_task(token: str, contact_id: str, title: str, body: str, due: datetime, assignee: str) -> str | None:
-    # Always create under the contact path and include contactId in the body so
-    # the task is linked. GHL does not cascade-delete tasks when a contact is
-    # removed — cleanup must DELETE /locations/{locationId}/tasks/{taskId}
-    # (contact-scoped DELETE can return 200 and still leave a location orphan).
+    # Always create under the contact path so the task is linked. Do not send
+    # contactId in the body — GHL may reject the create (200 write-back with no task).
+    # GHL does not cascade-delete tasks when a contact is removed; cleanup must
+    # DELETE /locations/{locationId}/tasks/{taskId} (contact-scoped DELETE can
+    # return 200 and still leave a location orphan).
     status, data = ghl_request(
         "POST",
         f"/contacts/{contact_id}/tasks",
@@ -1233,7 +1234,6 @@ def add_task(token: str, contact_id: str, title: str, body: str, due: datetime, 
             "dueDate": due.isoformat(),
             "assignedTo": assignee,
             "completed": False,
-            "contactId": contact_id,
         },
     )
     if status not in (200, 201) or not isinstance(data, dict):
