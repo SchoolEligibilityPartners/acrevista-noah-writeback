@@ -90,12 +90,12 @@ def normalize_phone(raw: Any) -> str | None:
     if not s:
         return None
     digits = re.sub(r"\D", "", s)
-    if len(digits) == 10:
-        return "+1" + digits
     if len(digits) == 11 and digits.startswith("1"):
-        return "+" + digits
-    if s.startswith("+") and len(digits) >= 8:
-        return "+" + digits
+        digits = digits[1:]
+    # NANP: area code and exchange cannot start with 0 or 1. This also
+    # rejects APN digit strings such as 0011634784.
+    if len(digits) == 10 and digits[0] not in "01" and digits[3] not in "01":
+        return "+1" + digits
     return None
 
 
@@ -109,6 +109,20 @@ def last10(phone: str | None) -> str | None:
 def is_555_test_phone(phone: str | None) -> bool:
     d = last10(phone)
     return bool(d and d.startswith("555"))
+
+
+# Never store AcreVista's own lines as the seller's callback. Compare last-10 digits.
+COMPANY_PHONES = {
+    "6156696149",  # AcreVista office
+    "9314633018",  # Noah inbound
+    "9313693316",  # Clint
+    "9313454493",  # Dustin
+}
+
+
+def is_company_phone(phone: str | None) -> bool:
+    d = last10(phone)
+    return bool(d and d in COMPANY_PHONES)
 
 
 def mask_phone(phone: str | None) -> str:
@@ -370,6 +384,116 @@ NAME_NOISE = {
 }
 
 
+_UNIQUE_COUNTIES: dict[str, str] | None = None
+_COUNTY_SUFFIX = re.compile(
+    r"\s+(county|parish|borough|census area|municipality|city and borough)$",
+    re.I,
+)
+_COUNTY_NAME_STOP = {
+    "on", "the", "a", "an", "in", "of", "our", "your", "this", "that",
+    "road", "rd", "hwy", "highway", "route", "cr", "county", "its", "it's",
+}
+
+
+def unique_counties() -> dict[str, str]:
+    global _UNIQUE_COUNTIES
+    if _UNIQUE_COUNTIES is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "unique_counties.json")
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            _UNIQUE_COUNTIES = {str(k).lower(): str(v).upper() for k, v in data.items()} if isinstance(data, dict) else {}
+        except OSError:
+            _UNIQUE_COUNTIES = {}
+    return _UNIQUE_COUNTIES
+
+
+def county_state(county: str | None) -> str | None:
+    if not county:
+        return None
+    key = _COUNTY_SUFFIX.sub("", county.strip()).strip().lower()
+    return unique_counties().get(key)
+
+
+def fallback_property_text(payload: dict[str, Any]) -> str:
+    """Summary plus assistant lines that state location — not used for name or callback phone."""
+    parts: list[str] = []
+    summary = (payload.get("summary") or "").strip()
+    if summary:
+        parts.append(summary)
+    transcripts = payload.get("transcripts") or payload.get("transcript") or []
+    if isinstance(transcripts, list):
+        for item in transcripts:
+            if not isinstance(item, dict):
+                continue
+            who = str(item.get("user") or item.get("speaker") or item.get("role") or item.get("id") or "").lower()
+            text = str(item.get("text") or item.get("content") or "").strip()
+            if not text:
+                continue
+            if who in {"assistant", "agent", "bot", "ai"} or who == "false":
+                if re.search(r"county|acre|state|california|florida|texas|tennessee", text, re.I):
+                    parts.append(text)
+    return "\n".join(parts)
+
+
+def parse_county_name(text: str) -> str | None:
+    if not text:
+        return None
+    patterns = [
+        r"\b(?:in|of)\s+([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){0,2})\s+County\b",
+        r"\bcounty\s+(?:is|as)\s+([A-Za-z][A-Za-z .'-]{1,40}?)(?:\s+county)?\b",
+        r"\bI have the county as\s+([A-Za-z][A-Za-z .'-]{1,40}?)(?:[.?,]|$)",
+        r"\b([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){0,2})\s+County\b",
+    ]
+    for pat in patterns:
+        for m in re.finditer(pat, text, re.I):
+            name = _COUNTY_SUFFIX.sub("", m.group(1).strip()).strip(" ,.")
+            if not name or name.lower() in _COUNTY_NAME_STOP:
+                continue
+            if name.lower() in {"road", "route", "highway"}:
+                continue
+            return name.title()
+    return None
+
+
+def looks_like_email_utterance(text: str) -> bool:
+    if re.search(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", text, re.I):
+        return True
+    if re.search(r"\b(at|@)\s+\w+\s*([.]|dot)\s*(com|net|org|edu|co|io|yahoo|gmail|hotmail|outlook)\b", text, re.I):
+        return True
+    if re.search(r"\b(gmail|yahoo|hotmail|outlook|icloud|aol)\s*([.]|dot)?\s*com\b", text, re.I):
+        return True
+    return False
+
+
+def is_price_utterance(text: str) -> bool:
+    """True when a turn is about a selling price, not a phone, APN, email, or address."""
+    if not text or looks_like_email_utterance(text):
+        return False
+    if re.search(r"\b(apn|parcel)\b", text, re.I):
+        return False
+    digits = spoken_digit_string(text)
+    if len(digits) >= 10:
+        return False
+    if re.search(r"\b(ask|asking|price|ballpark|dollars?|thousand|\$|per acre)\b", text, re.I):
+        return True
+    tokens = _tokenize_words(text)
+    if not tokens:
+        return False
+    filler = {
+        "yeah", "yes", "yep", "ok", "okay", "its", "it's", "it", "is", "about",
+        "like", "around", "just", "my", "the", "a", "an", "i", "id", "i'd",
+        "say", "maybe", "probably", "looking", "for", "want", "would", "take",
+        "dollars", "dollar", "bucks", "thousand", "k", "and",
+    }
+    numberish = set(WORD_ONES) | set(WORD_TENS) | set(WORD_SCALES) | {"point", "hundred"}
+    if all(tok in filler or tok in numberish or re.fullmatch(r"\d+(?:\.\d+)?", tok) or tok in {"k"} for tok in tokens):
+        # Must contain at least one number word or digit, and not be a tiny acreage-only "ten"
+        has_num = any(tok in numberish or re.fullmatch(r"\d+(?:\.\d+)?", tok) for tok in tokens)
+        return bool(has_num)
+    return False
+
+
 def _tokenize_words(text: str) -> list[str]:
     text = text.lower().replace("o'clock", " ").replace("oclock", " ")
     text = text.replace("-", " ").replace(".", " ").replace(",", " ")
@@ -426,23 +550,56 @@ def words_to_int(text: str) -> int | None:
     return total + current
 
 
-def parse_asking_price(text: str) -> str | None:
-    # Numeric first: $179,900 / 179900 / 179.9k
-    m = re.search(r"\$?\s*([\d,]+(?:\.\d+)?)\s*(k|thousand)?\b", text, re.I)
+def parse_asking_price(text: str, *, require_context: bool = False) -> str | None:
+    if not text:
+        return None
+    if require_context and not is_price_utterance(text) and "$" not in text:
+        return None
+    if looks_like_email_utterance(text):
+        return None
+    # Explicit currency or thousands first: $149,900 / 179.9k
+    m = re.search(r"\$\s*([\d,]+(?:\.\d+)?)\s*(k|thousand)?\b", text, re.I)
+    if not m:
+        m = re.search(r"\b([\d,]+(?:\.\d+)?)\s*(k|thousand)\b", text, re.I)
     if m and re.search(r"\d", m.group(1)):
         num = float(m.group(1).replace(",", ""))
         if m.group(2):
             num *= 1000
-        if num >= 100:
+        if 1000 <= num <= 50_000_000:
+            return str(int(num) if num == int(num) else num)
+
+    # A turn that is just a written number (149900 / 149,900)
+    compact = text.strip().rstrip(".")
+    if re.fullmatch(r"\$?\s*[\d,]+(?:\.\d+)?\s*(k|thousand)?", compact, re.I):
+        num_s = re.sub(r"[^\d.]", "", compact)
+        try:
+            num = float(num_s)
+        except ValueError:
+            num = 0
+        if re.search(r"k|thousand", compact, re.I):
+            num *= 1000
+        if 1000 <= num <= 50_000_000:
             return str(int(num) if num == int(num) else num)
 
     # Standard spoken: "one hundred seventy-nine thousand nine hundred"
-    scaled = words_to_int(text)
-    if scaled is not None and scaled >= 100:
-        return str(scaled)
+    # Only when the turn is a number phrase, not "three hundred foot" of frontage.
+    if not re.search(r"\b(foot|feet|frontage|acres?|miles?|hours?|years?)\b", text, re.I):
+        scaled = words_to_int(text)
+        if scaled is not None and 1000 <= scaled <= 50_000_000:
+            return str(scaled)
 
-    # Real-estate shorthand: "one seventy-nine nine" -> 179,900
+    # Real-estate shorthand: "one forty nine nine" / "one seventy-nine nine" -> 149,900 / 179,900
+    # Only on price-like utterances so "seven three" in an email cannot become 703000.
+    if not is_price_utterance(text) and "$" not in text:
+        return None
     tokens = _tokenize_words(text)
+    skip = {
+        "yeah", "yes", "yep", "ok", "okay", "its", "it's", "it", "is", "about",
+        "like", "around", "just", "my", "the", "a", "an", "i", "id", "i'd",
+        "say", "maybe", "probably", "looking", "for", "want", "would", "take",
+        "dollars", "dollar", "bucks", "and", "ask", "asking", "price", "ballpark",
+    }
+    tokens = [tok for tok in tokens if tok not in skip]
     vals: list[int] = []
     i = 0
     while i < len(tokens):
@@ -455,10 +612,12 @@ def parse_asking_price(text: str) -> str | None:
             vals.append(WORD_ONES[tok])
         elif tok in WORD_TENS:
             vals.append(WORD_TENS[tok])
-        elif tok.isdigit() and len(tok) <= 2:
+        elif tok.isdigit() and len(tok) <= 3:
             vals.append(int(tok))
+        else:
+            return None
         i += 1
-    if len(vals) == 3 and 1 <= vals[0] <= 9 and 1 <= vals[1] <= 99 and 1 <= vals[2] <= 9:
+    if len(vals) == 3 and 1 <= vals[0] <= 9 and 0 <= vals[1] <= 99 and 0 <= vals[2] <= 9:
         return str(vals[0] * 100000 + vals[1] * 1000 + vals[2] * 100)
     if len(vals) == 2 and 1 <= vals[0] <= 9 and 1 <= vals[1] <= 99:
         # "two fifty" -> 250,000
@@ -543,9 +702,17 @@ def extract_fields(payload: dict[str, Any], phone: str | None) -> dict[str, str]
         if val:
             out[key] = val
 
-    take("county", "property_county", pattern=r"([A-Za-z][A-Za-z .'-]{1,40}?)\s+County")
-    if "county" not in out:
-        take("county", pattern=r"(?:county(?:\s+is|\s*[:=])\s+|in\s+)([A-Za-z][A-Za-z .'-]{1,40}?)\s+county")
+    seller = text
+    fallback = fallback_property_text(payload)
+    loc_text = "\n".join(p for p in (seller, fallback) if p)
+
+    county = analysis_value(payload, "county", "property_county")
+    if county and re.search(r"\bcounty\b", str(county), re.I):
+        county = parse_county_name(str(county)) or _COUNTY_SUFFIX.sub("", str(county)).strip()
+    if not county:
+        county = parse_county_name(seller) or parse_county_name(fallback)
+    if county:
+        out["county"] = _COUNTY_SUFFIX.sub("", county).strip().title()
 
     take(
         "property_address",
@@ -561,7 +728,7 @@ def extract_fields(payload: dict[str, Any], phone: str | None) -> dict[str, str]
             if apn:
                 break
         if not apn:
-            apn = parse_apn(text)
+            apn = parse_apn(seller) or parse_apn(fallback)
     if apn:
         out["apn"] = apn
 
@@ -571,44 +738,49 @@ def extract_fields(payload: dict[str, Any], phone: str | None) -> dict[str, str]
             num = float(re.sub(r"[^0-9.]", "", str(acres)) or "nan")
             acres = str(int(num) if num == int(num) else num)
         except ValueError:
-            pass
-        out["acres"] = acres
-    else:
-        m = re.search(r"(\d+(?:\.\d+)?)\s*(?:acres|acre)\b", text, re.I)
+            acres = None
+    if not acres:
+        m = re.search(r"(\d+(?:\.\d+)?)\s*-?\s*(?:acres|acre)\b", loc_text, re.I)
         if m:
-            out["acres"] = m.group(1)
+            acres = m.group(1)
         else:
             for turn in turns:
                 raw = turn.strip().rstrip(".")
                 tokens = _tokenize_words(raw)
                 if not tokens or len(tokens) > 4:
                     continue
-                # A short "ten" / "3.5" / "ten acres" utterance only.
                 allowed = set(WORD_ONES) | set(WORD_TENS) | {"hundred", "point", "and", "acres", "acre"}
                 if all(tok in allowed or re.fullmatch(r"\d+(?:\.\d+)?", tok) for tok in tokens):
                     if any(tok in {"acres", "acre"} for tok in tokens) or len(tokens) <= 3:
-                        # Exclude something that is clearly a spelled phone fragment (4+ digit words).
                         digitish = [tok for tok in tokens if tok in WORD_ONES or tok.isdigit()]
                         if len(digitish) >= 4:
                             continue
                         if re.fullmatch(r"\d{1,4}(?:\.\d+)?", raw):
-                            out["acres"] = raw.lstrip("0") or raw
+                            acres = raw.lstrip("0") or raw
                             break
                         w = words_to_int(re.sub(r"\b(acres|acre)\b", "", raw, flags=re.I))
                         if w is not None and 0 < w <= 640:
-                            out["acres"] = str(w)
+                            acres = str(w)
                             break
+    if acres:
+        try:
+            num = float(str(acres).replace(",", ""))
+            out["acres"] = str(int(num) if num == int(num) else num)
+        except ValueError:
+            out["acres"] = str(acres)
 
     state = analysis_value(payload, "property_state", "state")
     if not state:
         for name, abbr in US_STATES.items():
-            if re.search(rf"\b{re.escape(name)}\b", text, re.I):
+            if re.search(rf"\b{re.escape(name)}\b", loc_text, re.I):
                 state = abbr
                 break
         if not state:
-            m = re.search(r"\b([A-Z]{2})\b(?:\s+\d{5}(?:-\d{4})?)?(?:[\s,.]|$)", text)
+            m = re.search(r"\b([A-Z]{2})\b(?:\s+\d{5}(?:-\d{4})?)?(?:[\s,.]|$)", loc_text)
             if m and m.group(1) in set(US_STATES.values()):
                 state = m.group(1)
+        if not state:
+            state = county_state(out.get("county"))
     if state:
         st = state.strip()
         out["property_state"] = US_STATES.get(st.lower(), st.upper() if len(st) == 2 else st)
@@ -617,31 +789,50 @@ def extract_fields(payload: dict[str, Any], phone: str | None) -> dict[str, str]
 
     asking = analysis_value(payload, "asking_price", "asking", "ballpark_ask", "seller_ask")
     if asking:
-        parsed = parse_asking_price(asking) or asking
-        out["asking_price"] = parsed
-    else:
-        # Prefer the seller turn after an asking-price question, else any seller turn that parses as money.
+        parsed = parse_asking_price(str(asking)) or (re.sub(r"\D", "", str(asking)) if str(asking).isdigit() else None)
+        if parsed:
+            out["asking_price"] = parsed
+    if "asking_price" not in out:
+        # Bind to price phrases / short money utterances only. First hit used to
+        # be "Seven Three" in an email -> 703000, skipping "one forty nine nine".
         for turn in turns:
-            parsed = parse_asking_price(turn)
+            parsed = parse_asking_price(turn, require_context=True)
             if parsed:
                 out["asking_price"] = parsed
-                # Don't break on a callback-number-sized value from a phone turn
-                digits = re.sub(r"\D", "", turn)
-                if len(digits) >= 10:
-                    out.pop("asking_price", None)
-                    continue
                 break
+        if "asking_price" not in out:
+            # Summary often has "ballpark ask of $149,900"
+            parsed = parse_asking_price(fallback, require_context=False)
+            if parsed and ("$" in fallback or re.search(r"\b(ask|asking|price|ballpark)\b", fallback, re.I)):
+                # Prefer the $-amount nearest an ask/ballpark mention
+                m = re.search(
+                    r"(?:ask|asking|ballpark|price)[^$.]{0,40}\$\s*([\d,]+(?:\.\d+)?)",
+                    fallback,
+                    re.I,
+                )
+                if m:
+                    out["asking_price"] = m.group(1).replace(",", "").split(".")[0]
+                else:
+                    out["asking_price"] = parsed
 
     phone2 = analysis_value(payload, "phone_2", "callback_phone", "best_callback", "best_number")
     if phone2:
         phone2 = normalize_phone(phone2) or parse_spoken_phone(phone2)
     if not phone2:
         for turn in turns:
+            if looks_like_email_utterance(turn) or re.search(r"\b(apn|parcel)\b", turn, re.I):
+                continue
             cand = parse_spoken_phone(turn)
-            if cand and cand != normalize_phone(phone):
+            if cand:
                 phone2 = cand
                 break
-    if phone2 and phone2 != normalize_phone(phone):
+    ani = normalize_phone(phone)
+    if phone2 and (is_company_phone(phone2) or (ani and last10(phone2) == last10(ani))):
+        # Stated callback was an AcreVista number (or already the ANI). Use the ANI.
+        phone2 = ani
+    if not phone2:
+        phone2 = ani
+    if phone2 and not is_company_phone(phone2):
         out["phone_2"] = phone2
 
     # Purchase Date only when an exact calendar date is present — never "about 10 years".
@@ -884,7 +1075,8 @@ def outcome_tags(payload: dict[str, Any], booked: datetime | None) -> list[str]:
     text = seller_text(payload).lower()
     tags: list[str] = []
     if re.search(r"\b(do not call|don't call|dnc|remove me|take me off)\b", text):
-        tags.append("status:dnc")
+        # Contact-only rule: never add GHL status tags (status:dnc, etc.).
+        tags.append("noah:dnc")
     if re.search(r"\bnot interested\b", text):
         tags.append("noah:not-interested")
     if re.search(r"\bwritten offer\b", text):

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import server as s
 
-# Minimal payload matching Dustin's 2026-11-30 inbound test call.
+# Minimal payload matching Dustin's first 2026-11-30 inbound test call (Dave Roberts).
 CALL = {
     "started_at": "2026-11-30T17:31:50.000Z",
     "from": "+19313344702",
@@ -48,32 +48,129 @@ CALL = {
     ),
 }
 
+# Second test call: David, Modoc County CA. Seller never said the county/state; they are in the summary.
+CALL2 = {
+    "started_at": "2026-11-30T21:38:44.000Z",
+    "from": "+19313344702",
+    "to": "+19314633018",
+    "inbound": True,
+    "summary": (
+        "Spoke with David, the sole owner and decision-maker for a 10-acre property in Modoc County "
+        "(APN 0011634784). The land features 300 feet of road frontage, electric utility access at the street, "
+        "no structures, no HOA, and no back taxes. David is ready to sell within a month with a ballpark ask "
+        "of $149,900. Best contact info is 615-669-6149 and blue rose seven three at Yahoo.com. "
+        "A callback with Clint, the head of acquisitions, was scheduled for this Friday at 12:00 PM."
+    ),
+    "concatenated_transcript": (
+        "assistant: Hi, this is Noah with Acre Vista. Our caller just passed you over. Who am I speaking with? \n"
+        " user: David. \n"
+        " assistant: Alright David, nice to meet you. We buy land, and we're interested in your property on "
+        "County Road Twelve in Modoc County. Is now an okay time for a couple of quick questions? "
+        "It'll just take a few minutes. \n"
+        " user: Yeah, let's go. \n"
+        " assistant: Great. What's the best number for a callback? \n"
+        " user: Six one five six six nine six one four nine. \n"
+        " assistant: Got it. And what's the best email if we send a written offer? \n"
+        " user: Blue Rose Seven Three at Yahoo.com. \n"
+        " assistant: Sounds good. I have the county as Modoc, but do you happen to have the address or the APN, "
+        "the parcel number? \n"
+        " user: Yes, it's going to be the APN is zero zero one one six three four seven eight four. \n"
+        " assistant: Thanks. How many acres is it? \n"
+        " user: ten \n"
+        " assistant: Understood. Do you have a ballpark asking price in mind? \n"
+        " user: Yeah, one forty nine nine. \n"
+        " assistant: Alright, David. Our head of acquisitions, Clint, will be in touch. "
+        "What day and time works best for him to reach out? \n"
+        " user: Friday. This coming Friday at twelve o'clock. \n"
+        " assistant: Friday at twelve works. Just to confirm, that's P.M., right? \n"
+        " user: Correct. \n"
+    ),
+}
 
-def main() -> None:
-    first, last = s.extract_name(CALL)
-    assert (first, last) == ("Dave", "Roberts"), (first, last)
-    fields = s.extract_fields(CALL, "+19313344702")
-    assert fields.get("county") == "Union", fields
-    assert fields.get("property_state") == "FL", fields
-    assert fields.get("acres") == "10", fields
-    assert fields.get("apn") == "061004714343", fields
-    assert fields.get("asking_price") == "179900", fields
-    assert fields.get("phone_2") == "+16156696149", fields
-    booked = s.parse_booked_time(CALL, s.call_datetime(CALL))
-    assert booked is not None and booked.isoformat() == "2026-12-04T13:00:00-05:00", booked
-    email = s.extract_email(s.seller_text(CALL)) or s.extract_email(CALL["summary"])
-    assert email == "authors@landdev.com", email
-    tags = s.outcome_tags(CALL, booked)
+
+def check(call, expect):
+    first, last = s.extract_name(call)
+    assert (first, last) == expect["name"], (first, last)
+    fields = s.extract_fields(call, expect["ani"])
+    for key, want in expect["fields"].items():
+        assert fields.get(key) == want, f"{key}: {fields.get(key)!r} != {want!r}"
+    booked = s.parse_booked_time(call, s.call_datetime(call))
+    assert booked is not None and booked.isoformat() == expect["booked"], booked
+    email = s.extract_email(s.seller_text(call)) or s.extract_email(call.get("summary") or "")
+    assert email == expect["email"], email
+    tags = s.outcome_tags(call, booked)
     assert "noah:callback-booked" in tags, tags
     assert "noah:written-offer" not in tags, tags
+    assert "status:dnc" not in tags, tags
+    assert not s.is_company_phone(fields.get("phone_2")), fields.get("phone_2")
+
+
+def main() -> None:
+    assert s.parse_asking_price("Blue Rose Seven Three at Yahoo.com.") is None
+    assert s.parse_asking_price("Yeah, one forty nine nine.", require_context=True) == "149900"
+    assert s.parse_asking_price("One seventy-nine nine.", require_context=True) == "179900"
+    assert s.is_company_phone("+16156696149")
+    assert s.is_company_phone("931-463-3018")
+    assert s.normalize_phone("0011634784") is None
+
+    check(
+        CALL,
+        {
+            "name": ("Dave", "Roberts"),
+            "ani": "+19313344702",
+            "fields": {
+                "county": "Union",
+                "property_state": "FL",
+                "acres": "10",
+                "apn": "061004714343",
+                "asking_price": "179900",
+                "phone_2": "+19313344702",  # 615-669-6149 is an AcreVista line
+            },
+            "booked": "2026-12-04T13:00:00-05:00",
+            "email": "authors@landdev.com",
+        },
+    )
+    check(
+        CALL2,
+        {
+            "name": ("David", None),
+            "ani": "+19313344702",
+            "fields": {
+                "county": "Modoc",
+                "property_state": "CA",
+                "acres": "10",
+                "apn": "0011634784",
+                "asking_price": "149900",
+                "phone_2": "+19313344702",
+            },
+            "booked": "2026-12-04T12:00:00-05:00",
+            "email": "blueroseseventhree@yahoo.com",
+        },
+    )
     print("PASS")
 
 
 if __name__ == "__main__":
-    # Also run against a saved full call payload when present (local only).
     saved = Path("/tmp/dustin-noah-test-call.json")
     if saved.exists():
         payload = json.loads(saved.read_text())
         first, last = s.extract_name(payload)
         assert (first, last) == ("Dave", "Roberts"), (first, last)
+        fields = s.extract_fields(payload, "+19313344702")
+        assert fields.get("asking_price") == "179900", fields
+        assert fields.get("phone_2") == "+19313344702", fields
+    saved2 = Path("/tmp/dustin-noah-test-call-2.json")
+    if saved2.exists():
+        payload = json.loads(saved2.read_text())
+        first, last = s.extract_name(payload)
+        assert (first, last) == ("David", None), (first, last)
+        fields = s.extract_fields(payload, "+19313344702")
+        assert fields.get("county") == "Modoc", fields
+        assert fields.get("property_state") == "CA", fields
+        assert fields.get("acres") == "10", fields
+        assert fields.get("apn") == "0011634784", fields
+        assert fields.get("asking_price") == "149900", fields
+        assert fields.get("phone_2") == "+19313344702", fields
+        booked = s.parse_booked_time(payload, s.call_datetime(payload))
+        assert booked and booked.isoformat() == "2026-12-04T12:00:00-05:00", booked
     main()
