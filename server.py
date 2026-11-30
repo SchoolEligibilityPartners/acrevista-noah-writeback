@@ -1219,6 +1219,10 @@ def add_note(token: str, contact_id: str, body_text: str) -> str | None:
 
 
 def add_task(token: str, contact_id: str, title: str, body: str, due: datetime, assignee: str) -> str | None:
+    # Always create under the contact path and include contactId in the body so
+    # the task is linked. GHL does not cascade-delete tasks when a contact is
+    # removed — cleanup must DELETE /locations/{locationId}/tasks/{taskId}
+    # (contact-scoped DELETE can return 200 and still leave a location orphan).
     status, data = ghl_request(
         "POST",
         f"/contacts/{contact_id}/tasks",
@@ -1229,6 +1233,7 @@ def add_task(token: str, contact_id: str, title: str, body: str, due: datetime, 
             "dueDate": due.isoformat(),
             "assignedTo": assignee,
             "completed": False,
+            "contactId": contact_id,
         },
     )
     if status not in (200, 201) or not isinstance(data, dict):
@@ -1236,6 +1241,37 @@ def add_task(token: str, contact_id: str, title: str, body: str, due: datetime, 
         return None
     task = data.get("task") or data
     return task.get("id") if isinstance(task, dict) else None
+
+
+
+def list_location_tasks(token: str, location_id: str) -> list[dict[str, Any]]:
+    status, data = ghl_request(
+        "GET",
+        f"/locations/{location_id}/tasks?isLocation=true",
+        token,
+    )
+    if status != 200 or not isinstance(data, dict):
+        return []
+    tasks = data.get("tasks") or data.get("data") or []
+    return tasks if isinstance(tasks, list) else []
+
+
+def get_location_task(token: str, location_id: str, task_id: str) -> tuple[int, dict[str, Any] | None]:
+    status, data = ghl_request("GET", f"/locations/{location_id}/tasks/{task_id}", token)
+    if status in (200, 201) and isinstance(data, dict):
+        task = data.get("task") or data
+        return status, task if isinstance(task, dict) else None
+    return status, None
+
+
+def delete_location_task(token: str, location_id: str, task_id: str) -> int:
+    """Delete a task at the location. This is the endpoint that actually removes it.
+
+    DELETE /contacts/{id}/tasks/{taskId} may return 200 but leave the task in the
+    location list with a null contactId after the contact is removed.
+    """
+    status, _ = ghl_request("DELETE", f"/locations/{location_id}/tasks/{task_id}", token)
+    return status
 
 
 def existing_tags(contact: dict[str, Any]) -> list[str]:

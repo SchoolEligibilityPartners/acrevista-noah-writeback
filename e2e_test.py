@@ -18,8 +18,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from server import (  # noqa: E402
     ET,
+    delete_location_task,
+    get_location_task,
     ghl_request,
     last10,
+    list_location_tasks,
     normalize_phone,
     search_contact,
 )
@@ -213,16 +216,32 @@ def main() -> None:
     if not result2.get("deduped") or result2.get("note_id") != note_id:
         fail("second POST did not dedupe against the existing Bland call id")
 
-    # Delete every task on this test contact, then the contact itself.
+    # Confirm the task is linked on the location task list (not just under the contact).
+    loc_tasks = list_location_tasks(token, LOC)
+    loc_match = next((tk for tk in loc_tasks if tk.get("id") == task.get("id")), None)
+    if not loc_match:
+        fail(f"new task {task.get('id')} not found on the location task list")
+    if (loc_match.get("contactId") or "") != contact_id:
+        fail(f"location task contactId is {loc_match.get('contactId')!r}, expected {contact_id}")
+    print("location task linked contactId", bool(loc_match.get("contactId")))
+
+    # Delete tasks at the location endpoint first (this is what actually removes them),
+    # confirm each with GET, then delete the contact. Do not rely on contact-scoped
+    # DELETE /contacts/{id}/tasks/{id} — it can return 200 and still leave an orphan.
     st, tasks_wrap = ghl_request("GET", f"/contacts/{contact_id}/tasks", token)
     tasks = (tasks_wrap or {}).get("tasks") or (tasks_wrap or {}).get("data") or [] if st == 200 else []
     task_ids = [t.get("id") for t in tasks if t.get("id")]
+    if task.get("id") and task["id"] not in task_ids:
+        task_ids.append(task["id"])
     print("deleting tasks", len(task_ids))
     for tid in task_ids:
-        dst, _ = ghl_request("DELETE", f"/contacts/{contact_id}/tasks/{tid}", token)
-        print("  DELETE task", tid, "HTTP", dst)
+        dst = delete_location_task(token, LOC, tid)
+        gst, _ = get_location_task(token, LOC, tid)
+        print("  DELETE location task", tid, "HTTP", dst, "GET", gst)
         if dst not in (200, 201, 204):
-            fail(f"DELETE task {tid} HTTP {dst}")
+            fail(f"DELETE location task {tid} HTTP {dst}")
+        if gst not in (400, 404):
+            fail(f"task {tid} still exists after delete (GET {gst})")
 
     dst, _ = ghl_request("DELETE", f"/contacts/{contact_id}", token)
     print("DELETE contact HTTP", dst)
@@ -232,7 +251,6 @@ def main() -> None:
     st, _ = ghl_request("GET", f"/contacts/{contact_id}", token)
     print("GET deleted contact HTTP", st)
     if st not in (404, 400):
-        # Some APIs return 200 with empty; treat remaining contact as failure.
         if st == 200:
             fail(f"contact {contact_id} still exists after delete")
     leftover = None
@@ -244,6 +262,18 @@ def main() -> None:
         time.sleep(1.5)
     if leftover and leftover.get("id") == contact_id:
         fail("search still returns the deleted test contact")
+
+    # Final orphan check on the location list.
+    leftovers = []
+    for tk in list_location_tasks(token, LOC):
+        tid = tk.get("id")
+        title = str(tk.get("title") or "")
+        cid = tk.get("contactId")
+        if tid in task_ids or (not cid and ("TEST - delete" in title or "Noah intake" in title)):
+            leftovers.append(tid)
+    print("orphan_tasks_left", leftovers)
+    if leftovers:
+        fail(f"orphan tasks remain after cleanup: {leftovers}")
     print("PASS")
 
 
