@@ -352,6 +352,12 @@ def test_grouped_digits_and_acreage():
     assert s.parse_spoken_phone("twenty acres") is None
 
 
+def test_county_from_intro():
+    assert s.parse_county_name("I have Mary on the line, the owner of the Meigs County property.") == "Meigs"
+    assert s.parse_county_name("It's in the Van Buren County area") == "Van Buren"
+    assert s.parse_county_name("Yeah, it's in Fort Worth County, parcel") == "Fort Worth"
+
+
 def test_price_filler():
     for txt, want in [
         ("About seven hundred thousand.", "700000"),
@@ -368,7 +374,7 @@ def run_dec7():
     import importlib
     for fn in (test_dec7_real_call, test_batchdialer_ani_and_stated, test_outside_ani_different_stated,
                test_correction_after_readback, test_no_stated_number_dialer_ani,
-               test_grouped_digits_and_acreage, test_price_filler):
+               test_grouped_digits_and_acreage, test_county_from_intro, test_price_filler):
         importlib.reload(s)
         globals()["s"] = s
         fn()

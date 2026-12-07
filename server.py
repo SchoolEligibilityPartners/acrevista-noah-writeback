@@ -500,6 +500,8 @@ def parse_county_name(text: str) -> str | None:
     for pat in patterns:
         for m in re.finditer(pat, text, re.I):
             name = _COUNTY_SUFFIX.sub("", m.group(1).strip()).strip(" ,.")
+            # "the owner of the Meigs County property" -> "Meigs", not "The Meigs".
+            name = re.sub(r"^(?:(?:the|a|an|our|your|this|that|his|her|their|my)\s+)+", "", name, flags=re.I).strip()
             if not name or name.lower() in _COUNTY_NAME_STOP:
                 continue
             if name.lower() in {"road", "route", "highway"}:
