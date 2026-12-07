@@ -1,0 +1,199 @@
+{
+ "call_id": "f8dfdfe0-3e73-416c-ac72-47a96d9c1549",
+ "started_at": "2026-12-07T14:54:58.000Z",
+ "created_at": "2026-12-07T14:54:59.239Z",
+ "call_length": 3.03333333333333,
+ "from": "+16156696149",
+ "to": "+19314633018",
+ "inbound": true,
+ "status": "completed",
+ "completed": true,
+ "summary": "Spoke with Dustin, the sole owner of a 100-acre vacant parcel in Fort Worth County (APN 00116754321). The property features 300 feet of road frontage and electric utilities, with no structures, liens, or HOA fees. Dustin is the sole decision maker and has a 1-2 month timeline with an asking price of approximately $700,000. A callback with Head of Acquisitions Clint is scheduled for tomorrow at any time. Contact info: 615-669-6149, seller@example.com.",
+ "concatenated_transcript": "assistant: Hi, this is Noah. \n user: Hi this is. \n assistant: Hi, this is- \n user: Hello, Noah. How are you? \n assistant: I'm doing- \n user: Yeah, I know I have Justin on the line. the owner of the Fort Worth property. I'll let you take it from here. \n assistant: Sounds good. \n user: Sounds good. All right. Thank you. \n assistant: Hi Justin, thanks for holding. This- \n user: I go. \n assistant: Hi Justin, thanks for holding. This is Noah- \n user: bless it. \n assistant: Hi Justin, thanks for holding. This is Noah with Acre Vista. \n user: Hey, Noah! \n assistant: What's the best number for a callback? \n user: Six one five six six nine six one four nine. \n assistant: What's the best email if we send a written offer? \n user: Seller at. example.com. \n assistant: Are you the owner on the title, and is anyone else on the deed we'd need to include? \n user: I'm the owner. No one else on the deed. \n assistant: What county is the property in, and do you have the address or the APN, the parcel number? \n user: Yeah, it's in Fort Worth County, parcel number zero zero one one six seven five. four three two one. \n assistant: How many acres is it? \n user: It's one hundred acres. \n assistant: How's the road access? Does it have any road frontage? \n user: Yes, it does. About three hundred feet. \n assistant: Are there utilities to it, like power or water? \n user: It does have a it does have electric access. Yes. \n assistant: Are there any structures on it? \n user: no \n assistant: Anything I should know about taxes or an HOA? Back taxes, liens, anything like that? \n user: No, no. Everything is everything is fine. \n assistant: If you did sell, what's your timeline look like, and is there any urgency? \n user: Probably one to two months. \n assistant: What are you hoping to get out of the property? \n user: About seven hundred thousand. \n assistant: Besides you, is anyone else a decision maker on a sale? \n user: No. \n assistant: Alright, our head of acquisitions, Clint, will contact you about an offer. When would be a good day and time for him to reach out? \n user: Uh, any time tomorrow. \n assistant: Sounds good. Before we wrap up, let me confirm. I have Justin, and the best number to reach you is six, one, five, six, six, nine, six, one, four, nine. Is that right? \n user: Yeah, it's actually Dustin, but that everything else is correct. \n assistant: Got it. Clint will follow up with you tomorrow about the offer. I appreciate your time, Dustin. You have a good one. \n user: Thank you. Bye bye. \n assistant: Bye. \n agent-action: Ended call \n ",
+ "transcripts": [
+  {
+   "user": "assistant",
+   "text": "Hi, this is Noah."
+  },
+  {
+   "user": "user",
+   "text": "Hi this is."
+  },
+  {
+   "user": "assistant",
+   "text": "Hi, this is-"
+  },
+  {
+   "user": "user",
+   "text": "Hello, Noah. How are you?"
+  },
+  {
+   "user": "assistant",
+   "text": "I'm doing-"
+  },
+  {
+   "user": "user",
+   "text": "Yeah, I know I have Justin on the line. the owner of the Fort Worth property. I'll let you take it from here."
+  },
+  {
+   "user": "assistant",
+   "text": "Sounds good."
+  },
+  {
+   "user": "user",
+   "text": "Sounds good. All right. Thank you."
+  },
+  {
+   "user": "assistant",
+   "text": "Hi Justin, thanks for holding. This-"
+  },
+  {
+   "user": "user",
+   "text": "I go."
+  },
+  {
+   "user": "assistant",
+   "text": "Hi Justin, thanks for holding. This is Noah-"
+  },
+  {
+   "user": "user",
+   "text": "bless it."
+  },
+  {
+   "user": "assistant",
+   "text": "Hi Justin, thanks for holding. This is Noah with Acre Vista."
+  },
+  {
+   "user": "user",
+   "text": "Hey, Noah!"
+  },
+  {
+   "user": "assistant",
+   "text": "What's the best number for a callback?"
+  },
+  {
+   "user": "user",
+   "text": "Six one five six six nine six one four nine."
+  },
+  {
+   "user": "assistant",
+   "text": "What's the best email if we send a written offer?"
+  },
+  {
+   "user": "user",
+   "text": "Seller at. example.com."
+  },
+  {
+   "user": "assistant",
+   "text": "Are you the owner on the title, and is anyone else on the deed we'd need to include?"
+  },
+  {
+   "user": "user",
+   "text": "I'm the owner. No one else on the deed."
+  },
+  {
+   "user": "assistant",
+   "text": "What county is the property in, and do you have the address or the APN, the parcel number?"
+  },
+  {
+   "user": "user",
+   "text": "Yeah, it's in Fort Worth County, parcel number zero zero one one six seven five. four three two one."
+  },
+  {
+   "user": "assistant",
+   "text": "How many acres is it?"
+  },
+  {
+   "user": "user",
+   "text": "It's one hundred acres."
+  },
+  {
+   "user": "assistant",
+   "text": "How's the road access? Does it have any road frontage?"
+  },
+  {
+   "user": "user",
+   "text": "Yes, it does. About three hundred feet."
+  },
+  {
+   "user": "assistant",
+   "text": "Are there utilities to it, like power or water?"
+  },
+  {
+   "user": "user",
+   "text": "It does have a it does have electric access. Yes."
+  },
+  {
+   "user": "assistant",
+   "text": "Are there any structures on it?"
+  },
+  {
+   "user": "user",
+   "text": "no"
+  },
+  {
+   "user": "assistant",
+   "text": "Anything I should know about taxes or an HOA? Back taxes, liens, anything like that?"
+  },
+  {
+   "user": "user",
+   "text": "No, no. Everything is everything is fine."
+  },
+  {
+   "user": "assistant",
+   "text": "If you did sell, what's your timeline look like, and is there any urgency?"
+  },
+  {
+   "user": "user",
+   "text": "Probably one to two months."
+  },
+  {
+   "user": "assistant",
+   "text": "What are you hoping to get out of the property?"
+  },
+  {
+   "user": "user",
+   "text": "About seven hundred thousand."
+  },
+  {
+   "user": "assistant",
+   "text": "Besides you, is anyone else a decision maker on a sale?"
+  },
+  {
+   "user": "user",
+   "text": "No."
+  },
+  {
+   "user": "assistant",
+   "text": "Alright, our head of acquisitions, Clint, will contact you about an offer. When would be a good day and time for him to reach out?"
+  },
+  {
+   "user": "user",
+   "text": "Uh, any time tomorrow."
+  },
+  {
+   "user": "assistant",
+   "text": "Sounds good. Before we wrap up, let me confirm. I have Justin, and the best number to reach you is six, one, five, six, six, nine, six, one, four, nine. Is that right?"
+  },
+  {
+   "user": "user",
+   "text": "Yeah, it's actually Dustin, but that everything else is correct."
+  },
+  {
+   "user": "assistant",
+   "text": "Got it. Clint will follow up with you tomorrow about the offer. I appreciate your time, Dustin. You have a good one."
+  },
+  {
+   "user": "user",
+   "text": "Thank you. Bye bye."
+  },
+  {
+   "user": "assistant",
+   "text": "Bye."
+  },
+  {
+   "user": "agent-action",
+   "text": "Ended call"
+  }
+ ]
+}

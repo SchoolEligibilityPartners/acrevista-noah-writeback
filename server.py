@@ -119,10 +119,48 @@ COMPANY_PHONES = {
     "9313454493",  # Dustin
 }
 
+# BatchDialer numbers Quality Callers dials from (account has these 10, Dec 3 2026).
+# An attended transfer to Noah is a new call placed by BatchDialer, so Bland's
+# inbound "from" is likely one of these, not the seller. Never file a GHL
+# contact under a dialer number.
+BATCHDIALER_PHONES = {
+    "3366770227",  # NC
+    "3525501564",  # Ocala FL
+    "3863568502",  # Bunnell FL
+    "4238792778",  # Georgetown TN
+    "6152418179",  # Spring Hill TN
+    "7065285626",  # GA
+    "8438696163",  # Edisto Island SC
+    "8652041256",  # Lenoir City TN
+    "9044091921",  # FL
+    "9313428490",  # Clarksville TN
+}
+
+
+# Lines that can never be a seller's callback number: Noah, AcreVista's GHL
+# lines, and BatchDialer caller IDs. Dustin's cell (615-669-6149) is NOT in
+# this set: when a seller (or Dustin testing) states it, accept it.
+GHL_LINES = {
+    "9313454493",  # AcreVista main GHL line (public site)
+    "9313693316",  # Clint GHL line
+}
+NOAH_LINES = {"9314633018"}
+
+
+def is_callback_excluded(phone: str | None) -> bool:
+    d = last10(phone)
+    return bool(d and (d in NOAH_LINES or d in GHL_LINES or d in BATCHDIALER_PHONES))
+
 
 def is_company_phone(phone: str | None) -> bool:
     d = last10(phone)
     return bool(d and d in COMPANY_PHONES)
+
+
+def is_internal_phone(phone: str | None) -> bool:
+    """AcreVista lines and BatchDialer caller IDs. Not a seller."""
+    d = last10(phone)
+    return bool(d and (d in COMPANY_PHONES or d in BATCHDIALER_PHONES))
 
 
 def mask_phone(phone: str | None) -> str:
@@ -263,7 +301,7 @@ def seller_turns(payload: dict[str, Any]) -> list[str]:
         concat = payload.get("concatenated_transcript") or ""
         if isinstance(payload.get("transcript"), str) and not concat:
             concat = payload.get("transcript") or ""
-        for m in re.finditer(r"(?im)^\s*user\s*:\s*(.+?)(?=\n\s*(?:user|assistant)\s*:|\Z)", concat):
+        for m in re.finditer(r"(?im)^\s*user\s*:\s*(.+?)(?=\n\s*(?:user|assistant)\s*:|\s*\Z)", concat):
             text = m.group(1).strip()
             if text:
                 turns.append(text)
@@ -381,7 +419,21 @@ NAME_NOISE = {
     "yeah", "yes", "yep", "yup", "hi", "hello", "hey", "this", "it's", "its",
     "ok", "okay", "right", "correct", "thanks", "thank", "bye", "goodbye",
     "no", "nope", "nah", "um", "uh", "hmm", "mhmm",
+    "sure", "alright", "fine", "great", "good", "cool", "well", "oh", "mhm",
+    "someone", "somebody", "a", "an", "the", "owner", "seller", "them", "him",
+    "her", "you", "your", "my", "our", "caller", "here", "land", "property",
+    # Filler / garbled turns seen on real calls ("I go.", "bless it.").
+    "i", "go", "bless", "it", "me", "we", "us", "they", "he", "she", "that",
+    "what", "who", "huh", "sorry", "pardon", "wait", "hold", "on", "one",
+    "moment", "perfect", "awesome", "absolutely", "definitely", "speaking",
+    "actually", "just", "also", "but", "and", "so", "is", "am", "are", "was",
+    "everything", "else", "all", "not", "doing", "how", "fine", "sounds",
+    "got", "gotcha", "bye-bye", "noted", "understood", "please", "thanks",
+    "morning", "afternoon", "evening", "tomorrow", "today", "anytime", "time",
 }
+NOISE_PHRASES = {"i go", "bless it", "god bless", "bye bye", "thank you", "you too", "sounds good", "got it", "hey noah", "hi noah", "hello noah", "all right", "i got", "go ahead"}
+NAME_QUESTION_RE = re.compile(r"\b(your name|who am i speaking with|who i'm speaking with|didn't catch your name|get your name|name\?)", re.I)
+READBACK_RE = re.compile(r"\b(let me confirm|i have\s+[A-Za-z'\-]+(?:\s+[A-Za-z'\-]+)?\s*,?\s+and\s+(?:the\s+)?(?:best\s+)?(?:callback\s+|phone\s+)?number)", re.I)
 
 
 _UNIQUE_COUNTIES: dict[str, str] | None = None
@@ -477,6 +529,8 @@ def is_price_utterance(text: str) -> bool:
         return False
     if re.search(r"\b(ask|asking|price|ballpark|dollars?|thousand|\$|per acre)\b", text, re.I):
         return True
+    if re.search(r"\b\d{2,4}(?:\.\d+)?\s*k\b", text, re.I):
+        return True
     tokens = _tokenize_words(text)
     if not tokens:
         return False
@@ -501,15 +555,30 @@ def _tokenize_words(text: str) -> list[str]:
 
 
 def spoken_digit_string(text: str) -> str:
-    """Turn 'six one five six six nine' or mixed digits into a digit string."""
+    """Turn 'six one five six six nine' or mixed digits into a digit string.
+
+    Also handles grouped speech such as 'nine thirty-one, two forty-six',
+    which becomes 931246.
+    """
     out: list[str] = []
-    for tok in _tokenize_words(text):
+    tokens = _tokenize_words(text)
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
         if tok.isdigit():
             out.append(tok)
+        elif tok in WORD_TENS:
+            nxt = tokens[i + 1] if i + 1 < len(tokens) else ""
+            if nxt in WORD_ONES and 1 <= WORD_ONES[nxt] <= 9:
+                out.append(str(WORD_TENS[tok] + WORD_ONES[nxt]))
+                i += 2
+                continue
+            out.append(str(WORD_TENS[tok]))
         elif tok in WORD_ONES and WORD_ONES[tok] <= 9:
             out.append(str(WORD_ONES[tok]))
         elif tok == "o":
             out.append("0")
+        i += 1
     return "".join(out)
 
 
@@ -550,9 +619,25 @@ def words_to_int(text: str) -> int | None:
     return total + current
 
 
+PRICE_FILLER_RE = re.compile(
+    r"\b(?:somewhere\s+(?:around|about|near)|in\s+the\s+range\s+of|i'?d\s+say|i\s+think|i'?m\s+hoping\s+for|hoping\s+for|"
+    r"looking\s+for|about|around|roughly|approximately|approx|maybe|like|probably|somewhere|um+|uh+|"
+    r"close\s+to|near|at\s+least|ish)\b",
+    re.I,
+)
+
+
+def strip_price_filler(text: str) -> str:
+    """'About seven hundred thousand.' -> 'seven hundred thousand.'"""
+    out = PRICE_FILLER_RE.sub(" ", text or "")
+    out = re.sub(r"^\W*(?:yeah|yes|yep|well|so|oh|okay|ok)\b[,.]?", " ", out.strip(), flags=re.I)
+    return re.sub(r"\s+", " ", out).strip(" ,")
+
+
 def parse_asking_price(text: str, *, require_context: bool = False) -> str | None:
     if not text:
         return None
+    text = strip_price_filler(text) or text
     if require_context and not is_price_utterance(text) and "$" not in text:
         return None
     if looks_like_email_utterance(text):
@@ -625,7 +710,63 @@ def parse_asking_price(text: str, *, require_context: bool = False) -> str | Non
     return None
 
 
+PHONE_CONNECTORS = {"and", "then"}
+
+
+def spoken_phone_runs(text: str) -> list[str]:
+    """Digit strings for each uninterrupted run of spoken/written numbers.
+
+    A non-number word ("acres", "my", "call") ends a run, so 'twenty acres.
+    My number is 931 246 0148' gives ['20', '9312460148'] instead of one
+    glued string. Commas and periods do not end a run.
+    """
+    runs: list[str] = []
+    cur: list[str] = []
+    tokens = _tokenize_words(text)
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        piece = None
+        if tok.isdigit():
+            piece = tok
+        elif tok in WORD_TENS:
+            nxt = tokens[i + 1] if i + 1 < len(tokens) else ""
+            if nxt in WORD_ONES and 1 <= WORD_ONES[nxt] <= 9:
+                piece = str(WORD_TENS[tok] + WORD_ONES[nxt])
+                i += 1
+            else:
+                piece = str(WORD_TENS[tok])
+        elif tok in WORD_ONES and WORD_ONES[tok] <= 9:
+            piece = str(WORD_ONES[tok])
+        elif tok == "o":
+            piece = "0"
+        if piece is not None:
+            cur.append(piece)
+        elif tok in PHONE_CONNECTORS and cur:
+            pass
+        elif cur:
+            runs.append("".join(cur))
+            cur = []
+        i += 1
+    if cur:
+        runs.append("".join(cur))
+    return runs
+
+
 def parse_spoken_phone(text: str) -> str | None:
+    # Prefer a single uninterrupted run of exactly 10 digits (or 11 with a
+    # leading 1). This avoids gluing an acreage, year, or parcel onto a phone.
+    runs = spoken_phone_runs(text)
+    exact = []
+    for run in runs:
+        if len(run) == 11 and run.startswith("1"):
+            run = run[1:]
+        if len(run) == 10:
+            phone = normalize_phone(run)
+            if phone:
+                exact.append(phone)
+    if exact:
+        return exact[-1]
     # Try a compact spoken/digit run first.
     digits = spoken_digit_string(text)
     # Also allow already-formatted numbers.
@@ -687,6 +828,102 @@ def extract_email(text: str) -> str | None:
         m = re.search(r"[A-Z0-9._%+-]{1,64}@[A-Z0-9.-]+\.[A-Z]{2,}", spoken, re.I)
         if m:
             return m.group(0).rstrip(".").lower()
+    return None
+
+
+def all_labeled_turns(payload: dict[str, Any]) -> list[tuple[str, str]]:
+    """(speaker, text) for every turn, in call order. speaker is 'user' or 'assistant'."""
+    turns: list[tuple[str, str]] = []
+    raw = payload.get("transcripts") or payload.get("transcript")
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            who = str(item.get("user") or item.get("speaker") or item.get("role") or item.get("id") or "").lower()
+            text = (item.get("text") or item.get("content") or item.get("message") or "").strip()
+            if not text:
+                continue
+            speaker = "assistant" if who in {"assistant", "agent", "bot", "ai", "noah"} else "user"
+            turns.append((speaker, text))
+    if not turns:
+        concat = payload.get("concatenated_transcript") or ""
+        if isinstance(payload.get("transcript"), str) and not concat:
+            concat = payload.get("transcript") or ""
+        pattern = r"(?im)(?:^|\s)(user|assistant)\s*:\s*(.+?)(?=\s*(?:user|assistant)\s*:|\s*\Z)"
+        for m in re.finditer(pattern, concat):
+            text = m.group(2).strip()
+            if text:
+                turns.append((m.group(1).lower(), text))
+    return turns
+
+
+def stated_callback_phone(payload: dict[str, Any]) -> str | None:
+    """Phone number the seller said on the call, or that Noah read back.
+
+    Dustin (Dec 3 2026): the seller states their phone number, and Noah
+    repeats it before the call ends. Walk the call in order. The number in
+    Noah's last read-back wins, since the seller confirms or corrects it at
+    the end. Otherwise use the last number the seller said. AcreVista and
+    BatchDialer numbers, and email/APN lines, are skipped. Never falls back
+    to the inbound caller ID.
+    """
+    # Ordered (speaker, phone) for every number said about the callback.
+    said: list[tuple[str, str]] = []
+    for speaker, turn in all_labeled_turns(payload):
+        if looks_like_email_utterance(turn) or re.search(r"\b(apn|parcel)\b", turn, re.I):
+            continue
+        if speaker == "assistant" and not re.search(
+            r"\b(number|callback|call you|reach you|phone)\b", turn, re.I
+        ):
+            continue
+        cand = parse_spoken_phone(turn)
+        if not cand or is_callback_excluded(cand):
+            continue
+        said.append((speaker, cand))
+    if said:
+        # The last number said on the call wins: Noah's closing read-back, or
+        # a correction the seller makes after that read-back.
+        return said[-1][1]
+    analysis_phone = analysis_value(payload, "phone_2", "callback_phone", "best_callback", "best_number")
+    if analysis_phone:
+        parsed = normalize_phone(analysis_phone) or parse_spoken_phone(analysis_phone)
+        if parsed and not is_callback_excluded(parsed):
+            return parsed
+    return None
+
+
+def choose_ghl_contact_phone(payload: dict[str, Any], noah_number: str) -> tuple[str | None, str]:
+    """Pick the GHL contact's primary phone.
+
+    Dustin (Dec 7 2026): the callback number the seller states on the call
+    (last stated: Noah's single end read-back, or a correction after it) is
+    ALWAYS the primary phone, whatever the caller ID is. If nothing valid was
+    stated, an outside caller ID is used. If the caller ID is one of our
+    lines or a BatchDialer number, return None: the contact is still created,
+    without a phone, and tagged noah:needs-callback-number.
+    """
+    stated = stated_callback_phone(payload)
+    if stated:
+        return stated, "stated_on_call"
+    ani = outside_caller_id(payload, noah_number)
+    if ani:
+        return ani, "caller_id"
+    return None, "needs_callback_number"
+
+
+def outside_caller_id(payload: dict[str, Any], noah_number: str) -> str | None:
+    """Inbound caller ID when it is a real outside number (not ours, not BatchDialer)."""
+    ani = seller_phone(payload, noah_number)
+    if ani and not is_internal_phone(ani) and not is_callback_excluded(ani):
+        return ani
+    return None
+
+
+def secondary_phone(payload: dict[str, Any], primary: str | None, noah_number: str = NOAH_NUMBER_DEFAULT) -> str | None:
+    """Outside caller ID for phone_2 when it differs from the primary phone."""
+    ani = outside_caller_id(payload, noah_number)
+    if ani and last10(ani) != last10(primary):
+        return ani
     return None
 
 
@@ -815,25 +1052,13 @@ def extract_fields(payload: dict[str, Any], phone: str | None) -> dict[str, str]
                 else:
                     out["asking_price"] = parsed
 
-    phone2 = analysis_value(payload, "phone_2", "callback_phone", "best_callback", "best_number")
-    if phone2:
-        phone2 = normalize_phone(phone2) or parse_spoken_phone(phone2)
-    if not phone2:
-        for turn in turns:
-            if looks_like_email_utterance(turn) or re.search(r"\b(apn|parcel)\b", turn, re.I):
-                continue
-            cand = parse_spoken_phone(turn)
-            if cand:
-                phone2 = cand
-                break
+    # phone_2 = the outside caller ID when it differs from the stated callback
+    # number (which is the primary phone). Never an AcreVista/BatchDialer line.
     ani = normalize_phone(phone)
-    if phone2 and (is_company_phone(phone2) or (ani and last10(phone2) == last10(ani))):
-        # Stated callback was an AcreVista number (or already the ANI). Use the ANI.
-        phone2 = ani
-    if not phone2:
-        phone2 = ani
-    if phone2 and not is_company_phone(phone2):
-        out["phone_2"] = phone2
+    stated = stated_callback_phone(payload)
+    primary = stated or (ani if ani and not is_internal_phone(ani) and not is_callback_excluded(ani) else None)
+    if ani and not is_internal_phone(ani) and not is_callback_excluded(ani) and last10(ani) != last10(primary):
+        out["phone_2"] = ani
 
     # Purchase Date only when an exact calendar date is present — never "about 10 years".
     date_val = analysis_value(payload, "purchase_date", "date_purchased", "bought_on")
@@ -857,53 +1082,171 @@ def extract_fields(payload: dict[str, Any], phone: str | None) -> dict[str, str]
     return out
 
 
+NAME_WORD = r"[A-Z][A-Za-z'\-]*"
+NAME_WORD_ANY = r"[A-Za-z][A-Za-z'\-]*"
+
+
+def introduced_or_readback_name(payload: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Seller name from the calling team's introduction or Noah's closing read-back.
+
+    Introduction (calling team, on the user channel):
+      "Hi Noah, I have John Smith on the line, the owner of the Meigs County property."
+    Closing read-back (Noah, assistant channel), said once at the end:
+      "Before we wrap up, let me confirm. I have John Smith, and the best number to reach you is ..."
+    Later mentions win, so a correction at the end is kept. Noah, Clint, and
+    Acre Vista are never returned as the seller.
+    """
+    found: list[tuple[str, str | None]] = []
+    patterns = [
+        # "I have John Smith on the line"
+        rf"(?i:\b(?:i have|i've got|i got)\s+)({NAME_WORD_ANY}(?:\s+{NAME_WORD_ANY})?)(?i:\s+on the line\b)",
+        # Noah's read-back: "I have John Smith, and the best number ..."
+        rf"(?i:\b(?:i have|i've got)\s+)({NAME_WORD_ANY}(?:\s+{NAME_WORD_ANY})?)(?i:\s*,?\s+and\s+(?:the\s+)?(?:best\s+)?(?:callback\s+|phone\s+)?number\b)",
+    ]
+    for speaker, turn in all_labeled_turns(payload):
+        for pat in patterns:
+            for m in re.finditer(pat, turn):
+                parts = m.group(1).split()
+                first = parts[0]
+                last = parts[1] if len(parts) > 1 else None
+                if first.lower() in AGENT_NAME_BLOCKLIST or first.lower() in NAME_NOISE:
+                    continue
+                if last and (last.lower() in AGENT_NAME_BLOCKLIST or last.lower() in NAME_NOISE):
+                    last = None
+                found.append((first.title(), last.title() if last else None))
+    if not found:
+        return None, None
+    first, last = found[-1]
+    if not last:
+        # Keep a last name from an earlier mention of the same first name.
+        for f, l in reversed(found):
+            if f == first and l:
+                last = l
+                break
+    return first, last
+
+
+def _clean_name_word(n: str | None) -> str | None:
+    if not n:
+        return None
+    n = str(n).strip().strip(".,!?;:").title()
+    if not n or n.lower() in NAME_NOISE or n.lower() in AGENT_NAME_BLOCKLIST:
+        return None
+    number_words = set(WORD_ONES) | set(WORD_TENS) | set(WORD_SCALES) | {"o", "oh"}
+    if n.lower() in number_words:
+        return None
+    if not re.fullmatch(r"[A-Za-z][A-Za-z'\-]*", n) or len(n) < 2:
+        return None
+    return n
+
+
+def _name_from_match(first_raw: str, rest: str) -> tuple[str | None, str | None]:
+    """First name plus a following capitalized word as last name (if it is a name)."""
+    first = _clean_name_word(first_raw)
+    if not first:
+        return None, None
+    last = None
+    m = re.match(r"\s+([A-Z][A-Za-z'\-]+)", rest)
+    if m:
+        last = _clean_name_word(m.group(1))
+    return first, last
+
+
+def corrected_name_after_readback(payload: dict[str, Any]) -> tuple[str | None, str | None]:
+    """A seller name correction said after Noah's end read-back.
+
+    "Yeah, it's actually Dustin", "No, it's Dustin", "my name is Dustin Chatman",
+    "It's Dustin, not Justin". The last correction wins.
+    """
+    turns = all_labeled_turns(payload)
+    rb_idx = None
+    for i, (speaker, turn) in enumerate(turns):
+        if speaker == "assistant" and READBACK_RE.search(turn):
+            rb_idx = i
+    patterns = [
+        r"\b(?:my name is|my name's|name is|name's|this is|call me)\s+([A-Za-z][A-Za-z'\-]*)",
+        r"\b(?:it's|it is|its)\s+actually\s+([A-Za-z][A-Za-z'\-]*)",
+        r"\bactually,?\s+(?:it's|it is|its)\s+([A-Za-z][A-Za-z'\-]*)",
+        r"^\W*(?:no|nope|nah)\b[,.!]?\s+(?:it's|it is|its|i'm|i am)\s+([A-Za-z][A-Za-z'\-]*)",
+        r"\b(?:it's|it is|its|i'm|i am)\s+([A-Za-z][A-Za-z'\-]*)\s*,?\s+not\s+[A-Za-z]",
+    ]
+    found: tuple[str | None, str | None] = (None, None)
+    if rb_idx is None:
+        return found
+    for speaker, turn in turns[rb_idx + 1 :]:
+        if speaker != "user":
+            continue
+        for pat in patterns:
+            m = re.search(pat, turn, re.I)
+            if m:
+                f, l = _name_from_match(m.group(1), turn[m.end(1):])
+                if f:
+                    found = (f, l)
+                    break
+    return found
+
+
+def self_stated_name(payload: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Seller says their own name ("my name is ...", "this is ...") or answers a name question."""
+    turns = all_labeled_turns(payload)
+    prev_assistant = ""
+    for speaker, turn in turns:
+        if speaker == "assistant":
+            prev_assistant = turn
+            continue
+        t = turn.strip()
+        if parse_spoken_phone(t) or is_price_utterance(t):
+            continue
+        if re.search(r"\b(on the line|take it from here|calling team)\b", t, re.I):
+            continue  # calling-team intro, handled by introduced_or_readback_name
+        m = re.search(r"\b(?:my name is|my name's|name's|this is|i'm|i am)\s+([A-Za-z][A-Za-z'\-]*)", t, re.I)
+        if m:
+            f, l = _name_from_match(m.group(1), t[m.end(1):])
+            if f:
+                return f, l
+        # A short stand-alone "Dave Roberts" turn counts ONLY as the answer to
+        # Noah asking for a name. Never title a contact from a filler turn.
+        if not NAME_QUESTION_RE.search(prev_assistant):
+            continue
+        core = t.strip(".,!?").strip()
+        if core.lower() in NOISE_PHRASES:
+            continue
+        parts = core.split()
+        if 1 <= len(parts) <= 3 and all(re.fullmatch(r"[A-Za-z][A-Za-z'\-]*\.?,?", x) for x in parts):
+            names = [_clean_name_word(x) for x in parts]
+            if names[0] and all(names):
+                return names[0], " ".join(names[1:]) or None
+    return None, None
+
+
 def extract_name(payload: dict[str, Any]) -> tuple[str | None, str | None]:
-    # Structured fields first, then seller turns only. Never parse assistant speech
-    # (that is how "this is Noah with" became firstName=Noah lastName=With).
+    """Seller name, in priority order.
+
+    1. A correction the seller makes after Noah's end read-back.
+    2. Structured analysis fields.
+    3. Calling-team intro ("I have X on the line") or Noah's read-back
+       (latest wins).
+    4. Seller's own statement, or a short answer to Noah's name question.
+    Never from assistant self-intros or filler turns ("I go.", "bless it.").
+    """
+    f, l = corrected_name_after_readback(payload)
+    if f:
+        return f, l
     first = analysis_value(payload, "first_name", "seller_first_name", "seller_name")
     last = analysis_value(payload, "last_name", "seller_last_name")
-    if not first:
-        first = None
     if first and " " in str(first) and not last:
-        parts = str(first).split(None, 1)
-        first, last = parts[0], parts[1]
-
-    def clean(n: str | None) -> str | None:
-        if not n:
-            return None
-        n = str(n).strip().strip(".,!?").title()
-        if not n or n.lower() in NAME_NOISE or n.lower() in AGENT_NAME_BLOCKLIST:
-            return None
-        if not re.fullmatch(r"[A-Za-z][A-Za-z'\-]*", n):
-            return None
-        return n
-
-    if not first:
-        for turn in seller_turns(payload):
-            t = turn.strip().strip(".,!?")
-            m = re.search(
-                r"(?:my name is|this is|i'm|i am|it's|name's)\s+([A-Za-z][A-Za-z'\-]*(?:\s+[A-Za-z][A-Za-z'\-]*)?)",
-                t,
-                re.I,
-            )
-            if m:
-                parts = m.group(1).split()
-                first, last = parts[0], (parts[1] if len(parts) > 1 else last)
-                break
-            # A short stand-alone "Dave Roberts" turn
-            parts = t.split()
-            if 1 <= len(parts) <= 3 and all(re.fullmatch(r"[A-Za-z][A-Za-z'\-]*\.?", p) for p in parts):
-                names = [p.strip(".") for p in parts]
-                if all(clean(n) for n in names) and names[0].lower() not in NAME_NOISE:
-                    first = names[0]
-                    last = " ".join(names[1:]) or last
-                    break
-    first, last = clean(first), clean(last)
-    if first and first.lower() in AGENT_NAME_BLOCKLIST:
-        first, last = None, None
-    if last and last.lower() in AGENT_NAME_BLOCKLIST:
-        last = None
-    return first, last
+        first, last = str(first).split(None, 1)
+    first, last = _clean_name_word(first), _clean_name_word(last)
+    if first:
+        return first, last
+    intro_first, intro_last = introduced_or_readback_name(payload)
+    intro_first, intro_last = _clean_name_word(intro_first), _clean_name_word(intro_last)
+    self_first, self_last = self_stated_name(payload)
+    if intro_first:
+        if not intro_last and self_first == intro_first and self_last:
+            intro_last = self_last
+        return intro_first, intro_last
+    return self_first, self_last
 
 
 def parse_booked_time(payload: dict[str, Any], call_dt: datetime | None = None) -> datetime | None:
@@ -1062,12 +1405,37 @@ def _parse_clock(time_str: str) -> tuple[int, int] | None:
     return None
 
 
-def default_due(call_dt: datetime | None = None) -> datetime:
+def call_end_datetime(payload: dict[str, Any], call_dt: datetime | None = None) -> datetime:
+    """Call end in America/New_York. Prefer start plus duration; else a later updated_at."""
+    start = call_dt or call_datetime(payload)
+    length = payload.get("call_length")
+    if isinstance(length, (int, float)) and length > 0:
+        return start + timedelta(minutes=float(length))
+    for raw in (payload.get("ended_at"), payload.get("end_time"), payload.get("updated_at")):
+        if not raw:
+            continue
+        text = str(raw).strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=ET)
+        end = dt.astimezone(ET)
+        if end >= start:
+            return end
+    return start
+
+
+def default_due(call_dt: datetime | None = None, payload: dict[str, Any] | None = None) -> datetime:
+    """Clint follow-up task is due 24 hours after the call ends."""
+    if payload is not None:
+        end = call_end_datetime(payload, call_dt)
+        return end + timedelta(hours=24)
     now = call_dt or datetime.now(ET)
-    due = now.replace(hour=17, minute=0, second=0, microsecond=0)
-    if due <= now:
-        due = due + timedelta(days=1)
-    return due
+    return now + timedelta(hours=24)
 
 
 def outcome_tags(payload: dict[str, Any], booked: datetime | None) -> list[str]:
@@ -1148,7 +1516,7 @@ class DuplicateContact(RuntimeError):
 def create_contact(
     token: str,
     location_id: str,
-    phone: str,
+    phone: str | None,
     first: str | None,
     last: str | None,
     email: str | None,
@@ -1159,10 +1527,11 @@ def create_contact(
         tags.append("TEST - delete")
     body: dict[str, Any] = {
         "locationId": location_id,
-        "phone": phone,
         "source": "Noah — AcreVista intake",
         "tags": tags,
     }
+    if phone:
+        body["phone"] = phone
     if first:
         body["firstName"] = first
     if last:
@@ -1278,6 +1647,9 @@ def existing_tags(contact: dict[str, Any]) -> list[str]:
     return [str(t) for t in (contact.get("tags") or [])]
 
 
+_PROCESSED_CALL_IDS: set[str] = set()
+
+
 def handle_webhook(payload: dict[str, Any]) -> dict[str, Any]:
     settings = cfg()
     payload = unwrap_payload(payload)
@@ -1296,37 +1668,61 @@ def handle_webhook(payload: dict[str, Any]) -> dict[str, Any]:
                 if k not in payload or payload.get(k) in (None, "", [], {}):
                     payload[k] = v
 
-    phone = seller_phone(payload, settings["noah_number"])
-    if not phone:
-        return {"ok": False, "error": "no_seller_phone", "call_id": call_id or None}
+    phone, phone_source = choose_ghl_contact_phone(payload, settings["noah_number"])
+    ani_outside = outside_caller_id(payload, settings["noah_number"])
+    phone_2 = secondary_phone(payload, phone, settings["noah_number"])
+    needs_number = phone is None
+
+    if call_id and call_id in _PROCESSED_CALL_IDS:
+        return {"ok": True, "deduped": True, "call_id": call_id, "reason": "already_processed"}
 
     test = is_test_payload(payload, phone)
     first, last = extract_name(payload)
-    if test and not first:
-        first, last = "TEST", "Delete"
+    if test:
+        base = " ".join(x for x in (first, last) if x) or "Delete"
+        first, last = f"TEST - delete {base}".strip(), None
 
     call_dt = call_datetime(payload)
-    fields = extract_fields(payload, phone)
+    fields = extract_fields(payload, seller_phone(payload, settings["noah_number"]))
+    if phone_2:
+        fields["phone_2"] = phone_2
+    else:
+        fields.pop("phone_2", None)
     email = extract_email(seller_text(payload)) or extract_email(payload.get("summary") or "")
-    booked = parse_booked_time(payload, call_dt)
-    due = booked or default_due(call_dt)
+    booked = None  # Noah no longer books a seller-chosen callback time.
+    due = default_due(call_dt, payload)
     tags_to_add = ["noah-intake", *outcome_tags(payload, booked)]
+    if needs_number:
+        tags_to_add.append("noah:needs-callback-number")
+        log(f"write-back no stated callback number and internal caller id call_id={call_id or '-'}; creating contact without phone")
     if test:
         tags_to_add.append("TEST - delete")
 
+    # Match by the stated callback number first, then the outside caller ID.
     contact = None
-    for attempt in range(3):
-        contact = search_contact(settings["token"], settings["location_id"], phone)
-        if contact:
-            break
-        if attempt < 2:
+    matched_by = None
+    lookups = [x for x in (phone, ani_outside) if x]
+    seen_l10: set[str] = set()
+    for num in lookups:
+        if last10(num) in seen_l10:
+            continue
+        seen_l10.add(last10(num) or "")
+        for attempt in range(3):
+            contact = search_contact(settings["token"], settings["location_id"], num)
+            if contact or attempt == 2:
+                break
             time.sleep(0.7)
+        if contact:
+            matched_by = "stated" if num == phone else "caller_id"
+            break
     created = False
     if contact is None:
         try:
             contact = create_contact(settings["token"], settings["location_id"], phone, first, last, email, test)
             created = True
         except DuplicateContact:
+            if not phone:
+                raise
             contact = search_contact(settings["token"], settings["location_id"], phone)
             if contact is None:
                 time.sleep(1.0)
@@ -1363,10 +1759,20 @@ def handle_webhook(payload: dict[str, Any]) -> dict[str, Any]:
     update_body["tags"] = merged_tags
     if email and not contact.get("email") and not test:
         update_body["email"] = email
+    if phone and not created and last10(contact.get("phone")) != last10(phone):
+        # The stated callback number is always the primary phone.
+        update_body["phone"] = phone
+        old_phone = normalize_phone(contact.get("phone"))
+        if old_phone and not is_internal_phone(old_phone) and not is_callback_excluded(old_phone) and "phone_2" not in fields:
+            update_body.setdefault("customFields", []).append({"id": FIELD_IDS["phone_2"], "field_value": old_phone})
     if first:
         existing_first = (contact.get("firstName") or "").strip()
         existing_last = (contact.get("lastName") or "").strip()
-        stale = existing_first.lower() in {"unknown", "inbound", "seller", "noah"} or existing_last.lower() in AGENT_NAME_BLOCKLIST
+        stale = (
+            existing_first.lower() in {"unknown", "inbound", "seller", "noah"}
+            or existing_last.lower() in AGENT_NAME_BLOCKLIST
+            or (existing_first and _clean_name_word(existing_first) is None and not existing_first.lower().startswith("test"))
+        )
         if created is False and (not existing_first or stale or test):
             update_body["firstName"] = first
             if last:
@@ -1386,49 +1792,70 @@ def handle_webhook(payload: dict[str, Any]) -> dict[str, Any]:
         or "seller"
     )
     recording = payload.get("recording_url") or payload.get("recording") or ""
-    transcript = payload.get("concatenated_transcript") or payload.get("transcript") or ""
-    excerpt = transcript.strip()
-    if len(excerpt) > TRANSCRIPT_EXCERPT_CHARS:
-        excerpt = excerpt[:TRANSCRIPT_EXCERPT_CHARS].rstrip() + "\n…[truncated]"
     summary = (payload.get("summary") or fields.get("call_summary") or "(no summary)").strip()
+    due_label_note = due.strftime("%a %b %-d, %Y %-I:%M %p ET")
 
+    def fmt_phone(ph: str | None) -> str:
+        d = last10(ph)
+        return f"({d[:3]}) {d[3:6]}-{d[6:]}" if d else "-"
+
+    def fmt_money(v: str | None) -> str:
+        try:
+            return f"${int(float(v)):,}" if v else "-"
+        except ValueError:
+            return v or "-"
+
+    location_bits = []
+    if fields.get("county"):
+        location_bits.append(f"{fields['county']} County" + (f", {fields['property_state']}" if fields.get("property_state") else ""))
+    if fields.get("property_address"):
+        location_bits.append(fields["property_address"])
     note_lines = []
     if test:
         note_lines.append("TEST - delete")
-        note_lines.append("")
-    note_lines.append("Noah intake (AcreVista)")
-    note_lines.append(f"Bland call id: {call_id or 'unknown'}")
+    note_lines.append(f"Noah intake - {call_dt.strftime('%a %b %-d, %Y %-I:%M %p ET')}")
+    note_lines.append(f"Seller: {' '.join(x for x in (first, last) if x) or 'name not given'}")
+    if phone and phone_source == "stated_on_call":
+        note_lines.append(f"CALLBACK NUMBER (stated on call): {fmt_phone(phone)}")
+    elif phone:
+        note_lines.append(f"CALLBACK NUMBER (caller ID, not stated on call): {fmt_phone(phone)}")
+    else:
+        note_lines.append("CALLBACK NUMBER: NOT CAPTURED - get it from the calling team")
+    if phone_2:
+        note_lines.append(f"Caller ID (phone 2): {fmt_phone(phone_2)}")
+    if email:
+        note_lines.append(f"Email: {email}")
+    if location_bits:
+        note_lines.append(f"Property: {'; '.join(location_bits)}")
+    detail = []
+    if fields.get("acres"):
+        detail.append(f"{fields['acres']} acres")
+    if fields.get("apn"):
+        detail.append(f"APN {fields['apn']}")
+    if detail:
+        note_lines.append("Parcel: " + ", ".join(detail))
+    note_lines.append(f"Asking: {fmt_money(fields.get('asking_price'))}")
+    if fields.get("motivation"):
+        note_lines.append(f"Timeline/motivation: {fields['motivation']}")
+    note_lines.append(f"Clint follow-up due: {due_label_note} (within 24 hours)")
+    note_lines.append("")
+    note_lines.append(f"Summary: {summary}")
+    note_lines.append("")
     if recording:
         note_lines.append(f"Recording: {recording}")
-    note_lines.append("")
-    note_lines.append("Summary:")
-    note_lines.append(summary)
-    if not booked:
-        due_label_note = due.strftime("%a %b %-d, %Y %-I:%M %p ET")
-        note_lines.append("")
-        note_lines.append(f"No callback time was booked; task is due {due_label_note} (end-of-day fallback).")
-    if excerpt:
-        note_lines.append("")
-        note_lines.append("Transcript excerpt:")
-        note_lines.append(excerpt)
+    note_lines.append(f"Bland call id: {call_id or 'unknown'}")
     note_id = add_note(settings["token"], contact_id, "\n".join(note_lines))
 
     due_label = due.strftime("%a %b %-d, %Y %-I:%M %p ET") if os.name != "nt" else due.strftime("%a %b %d, %Y %I:%M %p ET")
-    if booked:
-        task_why = f"Booked callback: {due_label}"
-        title = f"Call back {display_name} (Noah intake)"
-    else:
-        task_why = f"No callback time booked — follow up by {due_label}"
-        title = f"Follow up with {display_name} today (Noah intake)"
-        # If we rolled to tomorrow after 5 PM, say so plainly.
-        if due.date() != call_dt.date():
-            title = f"Follow up with {display_name} (Noah intake)"
+    task_why = f"Clint will contact within 24 hours — follow up by {due_label}"
+    title = f"Follow up with {display_name} (Noah intake)"
     if test:
         title = f"TEST - delete: {title}"
     task_body = "\n".join(
         [
             "TEST - delete" if test else "",
             task_why,
+            (f"Callback number: {fmt_phone(phone)}" if phone else "Callback number NOT captured - check with the calling team"),
             f"Bland call id: {call_id or 'unknown'}",
             f"Assigned to Clint (head of acquisitions).",
             f"Recording: {recording}" if recording else "",
@@ -1437,9 +1864,12 @@ def handle_webhook(payload: dict[str, Any]) -> dict[str, Any]:
     ).strip()
     task_id = add_task(settings["token"], contact_id, title, task_body, due, settings["clint_user_id"])
 
+    if call_id:
+        _PROCESSED_CALL_IDS.add(call_id)
     log(
         f"write-back call_id={call_id or '-'} contact={contact_id} created={created} "
-        f"test={test} phone={mask_phone(phone)} note={note_id} task={task_id} due={due.isoformat()}"
+        f"test={test} phone={mask_phone(phone)} source={phone_source} phone2={mask_phone(phone_2)} "
+        f"matched_by={matched_by or '-'} note={note_id} task={task_id} due={due.isoformat()}"
     )
     return {
         "ok": True,
@@ -1451,6 +1881,9 @@ def handle_webhook(payload: dict[str, Any]) -> dict[str, Any]:
         "due": due.isoformat(),
         "booked": bool(booked),
         "test": test,
+        "phone": mask_phone(phone),
+        "phone_source": phone_source,
+        "needs_callback_number": needs_number,
     }
 
 

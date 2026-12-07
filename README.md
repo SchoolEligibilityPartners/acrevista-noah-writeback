@@ -7,7 +7,10 @@ Rules baked in:
 - Do not move opportunity stages.
 - Do not send any message to the seller.
 - Write only existing custom fields. Never write offer-pipeline money fields (Est Retail, Std Offer 45%, Max 55%, Resale 85%, Clint Verbal Cap, Offer Approval, Comp Status). Purchase Date is written only when an exact calendar date is present.
-- Task due at the booked callback time, or today 5 PM ET (next 5 PM ET if that time has already passed).
+- Primary phone = the callback number the seller states on the call (last stated: Noah's single end read-back, or a correction after it), whatever the caller ID is. An outside caller ID that differs goes to Phone 2. Contacts are matched by the stated number first, then the outside caller ID.
+- No stated number: an outside caller ID is used; if the caller ID is ours or a BatchDialer line, the contact is still created without a phone and tagged `noah:needs-callback-number`. Noah, GHL, and BatchDialer numbers are never accepted as a callback number (Dustin's cell is accepted).
+- Clint task due 24 hours after the call ends (Noah says Clint will call within 24 hours; no seller-chosen time).
+- Note is short: seller, labeled callback number, property fields, asking price, summary, recording, call id.
 - If `BLAND_WEBHOOK_SECRET` is set, requests must present it as `X-Webhook-Secret`, `Authorization: Bearer`, or `?secret=`.
 - Payloads/contacts clearly marked as tests (metadata.test, `test-` call ids, or 555 numbers) also get the `TEST - delete` tag and DND.
 
