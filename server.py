@@ -1649,6 +1649,114 @@ def existing_tags(contact: dict[str, Any]) -> list[str]:
     return [str(t) for t in (contact.get("tags") or [])]
 
 
+# --- Google Chat lead alert (AcreVista Deals space) -------------------------------------
+# Same message the GHL "Lead Update" workflow posts (ghl-build-2026-11-23/workflow-H-raw-body.txt):
+# <users/all> header, then Name, Phone, Stage, Owner, APN, State, County, Acreage, Est. Price,
+# Asked Price, Purchase Price, Purchase Date, Address, Campaign, Motivation, Call Summary, Email, Open GHL.
+# The webhook URL is a host env var (GOOGLE_CHAT_WEBHOOK_URL); never commit or log it.
+GHL_CONTACT_URL = "https://app.gohighlevel.com/v2/location/{loc}/contacts/detail/{cid}"
+EXTRA_FIELD_IDS = {
+    "est_retail": "g9SiphrpZIkMhSLXRoFC",
+    "purchase_price": "485s52ldc4BVdxjnuTua",
+    "purchase_date": "bgi4ANqL246KDDgsZoBy",
+}
+
+
+def _one_line(v: Any, limit: int | None = None) -> str:
+    out = " ".join(str(v or "").split())
+    if limit and len(out) > limit:
+        out = out[: limit - 1].rstrip() + "…"
+    return out
+
+
+def _contact_field(contact: dict[str, Any], field_id: str) -> str:
+    for cf in contact.get("customFields") or []:
+        if isinstance(cf, dict) and cf.get("id") == field_id:
+            v = cf.get("value", cf.get("field_value"))
+            return "" if v is None else str(v)
+    return ""
+
+
+def build_chat_alert(
+    *,
+    name: str,
+    phone_text: str,
+    fields: dict[str, str],
+    contact: dict[str, Any],
+    email: str,
+    summary: str,
+    contact_url: str,
+) -> str:
+    def f(key: str) -> str:
+        v = fields.get(key)
+        if v:
+            return _one_line(v)
+        fid = FIELD_IDS.get(key) or EXTRA_FIELD_IDS.get(key)
+        return _one_line(_contact_field(contact, fid)) if fid else ""
+
+    def money(v: str) -> str:
+        try:
+            return f"${int(float(v)):,}" if v else ""
+        except ValueError:
+            return v
+
+    return (
+        "<users/all> \U0001F525 *AcreVista Lead Update*\n\n"
+        f"*Name:* {_one_line(name)}\n"
+        f"*Phone:* {phone_text}\n"
+        "*Stage:* Noah inbound intake (contact only)\n"
+        "*Owner:* Clint Welch\n"
+        f"*APN:* {f('apn')}\n"
+        f"*State:* {f('property_state')}\n"
+        f"*County:* {f('county')}\n"
+        f"*Acreage:* {f('acres')}\n"
+        f"*Est. Price:* {money(f('est_retail'))}\n"
+        f"*Asked Price:* {money(f('asking_price'))}\n"
+        f"*Purchase Price:* {money(f('purchase_price'))}\n"
+        f"*Purchase Date:* {f('purchase_date')}\n"
+        f"*Address:* {f('property_address')}\n"
+        "*Campaign:* AcreVista\n"
+        f"*Motivation:* {f('motivation')}\n"
+        f"*Call Summary:* {_one_line(summary, 1200)}\n"
+        f"*Email:* {_one_line(email or contact.get('email'))}\n\n"
+        f"Open GHL: {contact_url}"
+    )
+
+
+def _chat_post(url: str, text: str) -> int:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({"text": text}).encode(),
+        headers={"Content-Type": "application/json; charset=UTF-8", "User-Agent": UA},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            return resp.status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
+def post_chat_alert(text: str, call_id: str = "") -> bool:
+    """Post to AcreVista Deals. Never raises; one retry; never logs the URL."""
+    url = os.environ.get("GOOGLE_CHAT_WEBHOOK_URL") or ""
+    if not url:
+        log(f"chat-alert skipped (GOOGLE_CHAT_WEBHOOK_URL not set) call_id={call_id or '-'}")
+        return False
+    for attempt in (1, 2):
+        try:
+            status = _chat_post(url, text)
+            if 200 <= status < 300:
+                log(f"chat-alert posted call_id={call_id or '-'} attempt={attempt}")
+                return True
+            log(f"chat-alert http {status} call_id={call_id or '-'} attempt={attempt}")
+        except Exception as e:  # noqa: BLE001 - alert failure must never affect the GHL write
+            log(f"chat-alert error {type(e).__name__} call_id={call_id or '-'} attempt={attempt}")
+        if attempt == 1:
+            time.sleep(1.5)
+    return False
+
+
 _PROCESSED_CALL_IDS: set[str] = set()
 
 
@@ -1868,6 +1976,28 @@ def handle_webhook(payload: dict[str, Any]) -> dict[str, Any]:
 
     if call_id:
         _PROCESSED_CALL_IDS.add(call_id)
+
+    chat_posted = False
+    if not test:
+        try:
+            if phone:
+                phone_text = _one_line(contact.get("phone")) or phone
+                if phone_source != "stated_on_call":
+                    phone_text += " (caller ID - callback number not stated)"
+            else:
+                phone_text = "Not captured - get the callback number from the calling team"
+            alert = build_chat_alert(
+                name=display_name,
+                phone_text=phone_text,
+                fields=fields,
+                contact=contact,
+                email=email or "",
+                summary=summary,
+                contact_url=GHL_CONTACT_URL.format(loc=settings["location_id"], cid=contact_id),
+            )
+            chat_posted = post_chat_alert(alert, call_id)
+        except Exception as e:  # noqa: BLE001
+            log(f"chat-alert build error {type(e).__name__} call_id={call_id or '-'}")
     log(
         f"write-back call_id={call_id or '-'} contact={contact_id} created={created} "
         f"test={test} phone={mask_phone(phone)} source={phone_source} phone2={mask_phone(phone_2)} "
@@ -1886,6 +2016,7 @@ def handle_webhook(payload: dict[str, Any]) -> dict[str, Any]:
         "phone": mask_phone(phone),
         "phone_source": phone_source,
         "needs_callback_number": needs_number,
+        "chat_alert": chat_posted,
     }
 
 

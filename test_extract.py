@@ -370,11 +370,97 @@ def test_price_filler():
     assert s.parse_asking_price("Probably one to two months.", require_context=True) is None
 
 
+def _capture_chat(fail_first=0, raise_exc=False):
+    import os
+    os.environ["GOOGLE_CHAT_WEBHOOK_URL"] = "https://chat.example.invalid/hook?key=SECRET"
+    calls = []
+    state = {"n": 0}
+
+    def fake(url, text):
+        state["n"] += 1
+        calls.append((url, text))
+        if raise_exc:
+            raise OSError("boom")
+        return 500 if state["n"] <= fail_first else 200
+
+    s._chat_post = fake
+    s.time.sleep = lambda *_: None
+    return calls
+
+
+def test_chat_alert_format_and_dedupe():
+    import os
+    calls = _capture_chat()
+    g = FakeGHL().install()
+    r = s.handle_webhook(json.loads(json.dumps(REAL_DEC7)))
+    assert r["chat_alert"] is True and len(calls) == 1, (r, calls)
+    text = calls[0][1]
+    labels = ["Name", "Phone", "Stage", "Owner", "APN", "State", "County", "Acreage", "Est. Price", "Asked Price",
+              "Purchase Price", "Purchase Date", "Address", "Campaign", "Motivation", "Call Summary", "Email"]
+    assert text.startswith("<users/all> \U0001F525 *AcreVista Lead Update*\n\n"), text[:60]
+    got = [l.split(":*")[0].lstrip("*") for l in text.split("\n") if l.startswith("*")]
+    assert got == labels, got
+    assert "*Name:* Dustin\n" in text and "*Phone:* +16156696149\n" in text
+    assert "*Acreage:* 100\n" in text and "*Asked Price:* $700,000\n" in text
+    assert "*Campaign:* AcreVista\n" in text
+    assert text.rstrip().endswith("Open GHL: https://app.gohighlevel.com/v2/location/loc/contacts/detail/c1") or "/contacts/detail/c1" in text
+    # resend of the same Bland webhook: no second post
+    r2 = s.handle_webhook(json.loads(json.dumps(REAL_DEC7)))
+    assert r2.get("deduped") and len(calls) == 1, (r2, calls)
+    os.environ.pop("GOOGLE_CHAT_WEBHOOK_URL")
+
+
+def test_chat_alert_needs_number_and_retry():
+    import os
+    calls = _capture_chat(fail_first=1)
+    p = synth("+13525501564", [
+        ("user", "Hi Noah, I have Carl on the line, the owner of the Marion County property."),
+        ("assistant", "Hi Carl, thanks for holding. This is Noah with Acre Vista."),
+        ("user", "Yeah, I gotta run, just have Clint call me."),
+    ])
+    p["call_id"] = "t-needs-number"
+    FakeGHL().install()
+    r = s.handle_webhook(p)
+    assert r["needs_callback_number"] and r["chat_alert"] is True, r
+    assert len(calls) == 2  # one retry after the 500
+    assert "*Phone:* Not captured" in calls[-1][1], calls[-1][1]
+    os.environ.pop("GOOGLE_CHAT_WEBHOOK_URL")
+
+
+def test_chat_failure_never_breaks_write():
+    import os
+    calls = _capture_chat(raise_exc=True)
+    g = FakeGHL().install()
+    r = s.handle_webhook(json.loads(json.dumps(REAL_DEC7)))
+    assert r["ok"] and r["chat_alert"] is False and r["note_id"] and r["task_id"], r
+    assert len(calls) == 2 and len(g.notes) == 1 and len(g.tasks) == 1
+    os.environ.pop("GOOGLE_CHAT_WEBHOOK_URL")
+
+
+def test_chat_skipped_without_url_or_for_test_calls():
+    import os
+    os.environ.pop("GOOGLE_CHAT_WEBHOOK_URL", None)
+    calls = _capture_chat()
+    os.environ.pop("GOOGLE_CHAT_WEBHOOK_URL")
+    FakeGHL().install()
+    r = s.handle_webhook(json.loads(json.dumps(REAL_DEC7)))
+    assert r["chat_alert"] is False and not calls
+    calls = _capture_chat()
+    p = json.loads(json.dumps(REAL_DEC7))
+    p["call_id"] = "test-123"
+    FakeGHL().install()
+    r = s.handle_webhook(p)
+    assert r["test"] and r["chat_alert"] is False and not calls
+    os.environ.pop("GOOGLE_CHAT_WEBHOOK_URL")
+
+
 def run_dec7():
     import importlib
     for fn in (test_dec7_real_call, test_batchdialer_ani_and_stated, test_outside_ani_different_stated,
                test_correction_after_readback, test_no_stated_number_dialer_ani,
-               test_grouped_digits_and_acreage, test_county_from_intro, test_price_filler):
+               test_grouped_digits_and_acreage, test_county_from_intro, test_price_filler,
+               test_chat_alert_format_and_dedupe, test_chat_alert_needs_number_and_retry,
+               test_chat_failure_never_breaks_write, test_chat_skipped_without_url_or_for_test_calls):
         importlib.reload(s)
         globals()["s"] = s
         fn()

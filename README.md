@@ -10,6 +10,7 @@ Rules baked in:
 - Primary phone = the callback number the seller states on the call (last stated: Noah's single end read-back, or a correction after it), whatever the caller ID is. An outside caller ID that differs goes to Phone 2. Contacts are matched by the stated number first, then the outside caller ID.
 - No stated number: an outside caller ID is used; if the caller ID is ours or a BatchDialer line, the contact is still created without a phone and tagged `noah:needs-callback-number`. Noah, GHL, and BatchDialer numbers are never accepted as a callback number (Dustin's cell is accepted).
 - Clint task due 24 hours after the call ends (Noah says Clint will call within 24 hours; no seller-chosen time).
+- Every non-test intake posts a lead alert to the AcreVista Deals Google Chat space right after the GHL contact, note and task are saved (same text as the GHL "Lead Update" workflow). Needs host env `GOOGLE_CHAT_WEBHOOK_URL`; failure is logged, retried once, and never blocks the GHL write. Resent Bland webhooks (same call id) do not re-post.
 - Note is short: seller, labeled callback number, property fields, asking price, summary, recording, call id.
 - If `BLAND_WEBHOOK_SECRET` is set, requests must present it as `X-Webhook-Secret`, `Authorization: Bearer`, or `?secret=`.
 - Payloads/contacts clearly marked as tests (metadata.test, `test-` call ids, or 555 numbers) also get the `TEST - delete` tag and DND.
