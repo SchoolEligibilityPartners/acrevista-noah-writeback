@@ -11,6 +11,9 @@ Rules baked in:
 - No stated number: an outside caller ID is used; if the caller ID is ours or a BatchDialer line, the contact is still created without a phone and tagged `noah:needs-callback-number`. Noah, GHL, and BatchDialer numbers are never accepted as a callback number (Dustin's cell is accepted).
 - Clint task due 24 hours after the call ends (Noah says Clint will call within 24 hours; no seller-chosen time).
 - Every non-test intake posts a lead alert to the AcreVista Deals Google Chat space right after the GHL contact, note and task are saved (same text as the GHL "Lead Update" workflow). Needs host env `GOOGLE_CHAT_WEBHOOK_URL`; failure is logged, retried once, and never blocks the GHL write. Resent Bland webhooks (same call id) do not re-post.
+- Seller never states a name: the first/last name the calling team announced in the transfer intro ("I have Ronald on the line") is used.
+- Caller ID is the only phone (no number stated on the call): contact is tagged `noah:phone-unverified`; the note, Clint's task (title and body) and the Chat alert say "UNVERIFIED - caller ID only, confirm before relying on it".
+- Silent seller (no words after the calling team's intro, no stated number): contact is still created and tagged `noah:no-response`; the task says the seller never spoke, likely a bad connection, try the number once; the Chat alert Stage reads "Noah inbound - NO RESPONSE". Offline replay tests: `python3 test_silent.py`.
 - Note is short: seller, labeled callback number, property fields, asking price, summary, recording, call id.
 - If `BLAND_WEBHOOK_SECRET` is set, requests must present it as `X-Webhook-Secret`, `Authorization: Bearer`, or `?secret=`.
 - Payloads/contacts clearly marked as tests (metadata.test, `test-` call ids, or 555 numbers) also get the `TEST - delete` tag and DND.

@@ -845,6 +845,8 @@ def all_labeled_turns(payload: dict[str, Any]) -> list[tuple[str, str]]:
             text = (item.get("text") or item.get("content") or item.get("message") or "").strip()
             if not text:
                 continue
+            if who.startswith("agent-action") or who in {"system", "tool", "function"}:
+                continue  # "Ended call" etc. is not anyone speaking
             speaker = "assistant" if who in {"assistant", "agent", "bot", "ai", "noah"} else "user"
             turns.append((speaker, text))
     if not turns:
@@ -1101,7 +1103,10 @@ def introduced_or_readback_name(payload: dict[str, Any]) -> tuple[str | None, st
     found: list[tuple[str, str | None]] = []
     patterns = [
         # "I have John Smith on the line"
-        rf"(?i:\b(?:i have|i've got|i got)\s+)({NAME_WORD_ANY}(?:\s+{NAME_WORD_ANY})?)(?i:\s+on the line\b)",
+        rf"(?i:\b(?:i have|i've got|i got|got|we have|we've got)\s+(?:here\s+)?)({NAME_WORD_ANY}(?:\s+{NAME_WORD_ANY})?)(?i:\s+(?:on the line|on hold|here with me|on with me|with me)\b)",
+        # "I have Ronald here" / "Ronald is on the line"
+        rf"(?i:\b(?:i have|i've got|i got)\s+)({NAME_WORD_ANY}(?:\s+{NAME_WORD_ANY})?)(?i:\s+here\b)",
+        rf"(?i:\b(?:here is|here's|meet|connecting you (?:with|to))\s+)({NAME_WORD_ANY}(?:\s+{NAME_WORD_ANY})?)(?i:\s*(?:,|\.|on the line|the owner)\b)",
         # Noah's read-back: "I have John Smith, and the best number ..."
         rf"(?i:\b(?:i have|i've got)\s+)({NAME_WORD_ANY}(?:\s+{NAME_WORD_ANY})?)(?i:\s*,?\s+and\s+(?:the\s+)?(?:best\s+)?(?:callback\s+|phone\s+)?number\b)",
     ]
@@ -1219,6 +1224,50 @@ def self_stated_name(payload: dict[str, Any]) -> tuple[str | None, str | None]:
             if names[0] and all(names):
                 return names[0], " ".join(names[1:]) or None
     return None, None
+
+
+# Calling-team (QC) transfer introduction, e.g. "Hi Noah, I have here Ronald on the line,
+# the owner of the X County property. I'll let you take it from here."
+TRANSFER_INTRO_RE = re.compile(
+    r"\b(on the line|on hold|take it from here|let you take it|calling team|connecting you|"
+    r"i('ll| will) let you|passing (him|her|them) over|transferring)\b",
+    re.I,
+)
+
+
+def seller_engaged(payload: dict[str, Any]) -> bool:
+    """True if anyone other than the calling team's introduction spoke on the user side.
+
+    Noise ("で", ".", a lone letter) does not count. "Hello?" or "yeah" does.
+    """
+    for speaker, turn in all_labeled_turns(payload):
+        if speaker != "user":
+            continue
+        if TRANSFER_INTRO_RE.search(turn):
+            continue
+        if re.search(r"[A-Za-z]{2,}", turn) or parse_spoken_phone(turn):
+            return True
+    return False
+
+
+def is_no_response_call(payload: dict[str, Any]) -> bool:
+    """The seller never spoke after the transfer (bad connection / silent line).
+
+    No seller words beyond the QC introduction, no stated callback number, and
+    no usable intake. Noah may have spoken; that does not make it a response.
+    """
+    if seller_engaged(payload):
+        return False
+    if stated_callback_phone(payload):
+        return False
+    return True
+
+
+def intro_announced_name(payload: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Name the calling team announced in the transfer intro (used if the seller never gives one)."""
+    first, last = introduced_or_readback_name(payload)
+    return _clean_name_word(first), _clean_name_word(last)
+
 
 
 def extract_name(payload: dict[str, Any]) -> tuple[str | None, str | None]:
@@ -1686,6 +1735,7 @@ def build_chat_alert(
     email: str,
     summary: str,
     contact_url: str,
+    stage: str = "Noah inbound intake (contact only)",
 ) -> str:
     def f(key: str) -> str:
         v = fields.get(key)
@@ -1704,7 +1754,7 @@ def build_chat_alert(
         "<users/all> \U0001F525 *AcreVista Lead Update*\n\n"
         f"*Name:* {_one_line(name)}\n"
         f"*Phone:* {phone_text}\n"
-        "*Stage:* Noah inbound intake (contact only)\n"
+        f"*Stage:* {stage}\n"
         "*Owner:* Clint Welch\n"
         f"*APN:* {f('apn')}\n"
         f"*State:* {f('property_state')}\n"
@@ -1760,6 +1810,16 @@ def post_chat_alert(text: str, call_id: str = "") -> bool:
 _PROCESSED_CALL_IDS: set[str] = set()
 
 
+UNVERIFIED_WARNING = "UNVERIFIED \u2013 caller ID only, confirm before relying on it"
+NO_RESPONSE_SUMMARY = (
+    "NO RESPONSE - the seller never spoke on the transfer, so Noah collected no intake details. "
+    "Likely a bad connection."
+)
+NO_RESPONSE_TASK_NOTE = (
+    "The seller never spoke on the transfer. It was likely a bad connection. Try the number once."
+)
+
+
 def handle_webhook(payload: dict[str, Any]) -> dict[str, Any]:
     settings = cfg()
     payload = unwrap_payload(payload)
@@ -1788,6 +1848,11 @@ def handle_webhook(payload: dict[str, Any]) -> dict[str, Any]:
 
     test = is_test_payload(payload, phone)
     first, last = extract_name(payload)
+    if not first:
+        # Seller never gave a name: use the one the calling team announced in the intro.
+        first, last = intro_announced_name(payload)
+    no_response = is_no_response_call(payload)
+    phone_unverified = bool(phone) and phone_source == "caller_id"
     if test:
         base = " ".join(x for x in (first, last) if x) or "Delete"
         first, last = f"TEST - delete {base}".strip(), None
@@ -1805,6 +1870,11 @@ def handle_webhook(payload: dict[str, Any]) -> dict[str, Any]:
     if needs_number:
         tags_to_add.append("noah:needs-callback-number")
         log(f"write-back no stated callback number and internal caller id call_id={call_id or '-'}; creating contact without phone")
+    if no_response:
+        tags_to_add.append("noah:no-response")
+        log(f"write-back no-response call (seller never spoke) call_id={call_id or '-'}")
+    if phone_unverified:
+        tags_to_add.append("noah:phone-unverified")
     if test:
         tags_to_add.append("TEST - delete")
 
@@ -1903,6 +1973,8 @@ def handle_webhook(payload: dict[str, Any]) -> dict[str, Any]:
     )
     recording = payload.get("recording_url") or payload.get("recording") or ""
     summary = (payload.get("summary") or fields.get("call_summary") or "(no summary)").strip()
+    if no_response:
+        summary = NO_RESPONSE_SUMMARY
     due_label_note = due.strftime("%a %b %-d, %Y %-I:%M %p ET")
 
     def fmt_phone(ph: str | None) -> str:
@@ -1924,11 +1996,17 @@ def handle_webhook(payload: dict[str, Any]) -> dict[str, Any]:
     if test:
         note_lines.append("TEST - delete")
     note_lines.append(f"Noah intake - {call_dt.strftime('%a %b %-d, %Y %-I:%M %p ET')}")
-    note_lines.append(f"Seller: {' '.join(x for x in (first, last) if x) or 'name not given'}")
+    if no_response:
+        note_lines.append("NO RESPONSE: the seller never spoke on the transfer. Likely a bad connection. Try the number once.")
+    seller_label = ' '.join(x for x in (first, last) if x) or 'name not given'
+    if no_response and (first or last):
+        seller_label += " (name from the calling team's intro)"
+    note_lines.append(f"Seller: {seller_label}")
     if phone and phone_source == "stated_on_call":
         note_lines.append(f"CALLBACK NUMBER (stated on call): {fmt_phone(phone)}")
     elif phone:
         note_lines.append(f"CALLBACK NUMBER (caller ID, not stated on call): {fmt_phone(phone)}")
+        note_lines.append(f"{UNVERIFIED_WARNING}")
     else:
         note_lines.append("CALLBACK NUMBER: NOT CAPTURED - get it from the calling team")
     if phone_2:
@@ -1959,12 +2037,18 @@ def handle_webhook(payload: dict[str, Any]) -> dict[str, Any]:
     due_label = due.strftime("%a %b %-d, %Y %-I:%M %p ET") if os.name != "nt" else due.strftime("%a %b %d, %Y %I:%M %p ET")
     task_why = f"Clint will contact within 24 hours — follow up by {due_label}"
     title = f"Follow up with {display_name} (Noah intake)"
+    if no_response:
+        title += " - NO RESPONSE"
+    if phone_unverified:
+        title += " - PHONE UNVERIFIED (caller ID only)"
     if test:
         title = f"TEST - delete: {title}"
     task_body = "\n".join(
         [
             "TEST - delete" if test else "",
             task_why,
+            NO_RESPONSE_TASK_NOTE if no_response else "",
+            UNVERIFIED_WARNING if phone_unverified else "",
             (f"Callback number: {fmt_phone(phone)}" if phone else "Callback number NOT captured - check with the calling team"),
             f"Bland call id: {call_id or 'unknown'}",
             f"Assigned to Clint (head of acquisitions).",
@@ -1983,7 +2067,7 @@ def handle_webhook(payload: dict[str, Any]) -> dict[str, Any]:
             if phone:
                 phone_text = _one_line(contact.get("phone")) or phone
                 if phone_source != "stated_on_call":
-                    phone_text += " (caller ID - callback number not stated)"
+                    phone_text += " (UNVERIFIED - caller ID only, confirm before relying on it)"
             else:
                 phone_text = "Not captured - get the callback number from the calling team"
             alert = build_chat_alert(
@@ -1994,6 +2078,7 @@ def handle_webhook(payload: dict[str, Any]) -> dict[str, Any]:
                 email=email or "",
                 summary=summary,
                 contact_url=GHL_CONTACT_URL.format(loc=settings["location_id"], cid=contact_id),
+                stage=("Noah inbound - NO RESPONSE (contact only)" if no_response else "Noah inbound intake (contact only)"),
             )
             chat_posted = post_chat_alert(alert, call_id)
         except Exception as e:  # noqa: BLE001
@@ -2016,6 +2101,8 @@ def handle_webhook(payload: dict[str, Any]) -> dict[str, Any]:
         "phone": mask_phone(phone),
         "phone_source": phone_source,
         "needs_callback_number": needs_number,
+        "no_response": no_response,
+        "phone_unverified": phone_unverified,
         "chat_alert": chat_posted,
     }
 

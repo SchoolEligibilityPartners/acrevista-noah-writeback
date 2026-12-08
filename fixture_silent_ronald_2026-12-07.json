@@ -1,0 +1,58 @@
+{
+ "call_id": "test-ronald-silent-replay",
+ "c_id": "test-ronald-silent-replay",
+ "created_at": "2026-12-07T17:42:06.268Z",
+ "call_length": 0.683333333333333,
+ "to": "+19314633018",
+ "from": "+15555550142",
+ "inbound": true,
+ "metadata": {
+  "company": "AcreVista",
+  "purpose": "live-transfer seller intake",
+  "agent_name": "Noah"
+ },
+ "completed": true,
+ "status": "completed",
+ "summary": "Not enough information to generate summary",
+ "concatenated_transcript": "assistant: Hi, this is Noah. \n user: Hi Noah, I have here Ronald on the line, the owner of the Cheveline County. I'll let you take it from here. \n assistant: Hi Ronald, thanks for holding. This is Noah with Acre Vista. \n assistant: Ronald, are you there? \n assistant: Hi Ronald, this is Noah with Acre Vista. Our head of acquisitions will be in touch within 24 hours. Thanks. \n agent-action: Ended call \n ",
+ "transcripts": [
+  {
+   "id": 1167286711,
+   "user": "assistant",
+   "text": "Hi, this is Noah.",
+   "created_at": "2026-12-07T17:42:08.410Z"
+  },
+  {
+   "id": 1167287743,
+   "user": "user",
+   "text": "Hi Noah, I have here Ronald on the line, the owner of the Cheveline County. I'll let you take it from here.",
+   "created_at": "2026-12-07T17:42:18.196Z"
+  },
+  {
+   "id": 1167288131,
+   "user": "assistant",
+   "text": "Hi Ronald, thanks for holding. This is Noah with Acre Vista.",
+   "created_at": "2026-12-07T17:42:21.883Z"
+  },
+  {
+   "id": 1167289123,
+   "user": "assistant",
+   "text": "Ronald, are you there?",
+   "created_at": "2026-12-07T17:42:31.433Z"
+  },
+  {
+   "id": 1167290656,
+   "user": "assistant",
+   "text": "Hi Ronald, this is Noah with Acre Vista. Our head of acquisitions will be in touch within 24 hours. Thanks.",
+   "created_at": "2026-12-07T17:42:47.189Z"
+  },
+  {
+   "id": 1167290655,
+   "user": "agent-action",
+   "text": "Ended call",
+   "created_at": "2026-12-07T17:42:47.190Z"
+  }
+ ],
+ "started_at": "2026-12-07T17:42:05.000Z",
+ "analysis": null
+}
